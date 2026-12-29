@@ -60,6 +60,7 @@ namespace Yotei
         readonly Dictionary<string, bool> mouseLook = new Dictionary<string, bool>();
         JsonObject config = new(); // as last read or written, with the keys nobody here knows
         DateTime seen;             // when that was, by the file's own time
+        long seenLength = -1;      // NTFS timestamps can stay equal across back-to-back writes
 
         public static string Full(string path) => path == "" ? "" : Path.GetFullPath(path, Root);
         /// Inside the folder without its place on the disk, so that it can be moved.
@@ -70,17 +71,27 @@ namespace Yotei
         }
 
         /// Somebody else wrote config.json since it was read or written here.
-        public bool Edited => File.GetLastWriteTimeUtc(ConfigFile) != seen;
+        public bool Edited
+        {
+            get
+            {
+                var file = new FileInfo(ConfigFile);
+                return !file.Exists ? seenLength >= 0 : file.LastWriteTimeUtc != seen || file.Length != seenLength;
+            }
+        }
 
         bool ReadConfig(out bool broken)
         {
             broken = false;
-            var time = File.GetLastWriteTimeUtc(ConfigFile);
+            var info = new FileInfo(ConfigFile);
+            var time = info.LastWriteTimeUtc;
+            var length = info.Length;
             using var file = new StreamReader(new FileStream(ConfigFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
             if (Config.Parse(file.ReadToEnd()) is { } read) config = read;
             // Keep it for a look.
             else { File.Copy(ConfigFile, ConfigFile + ".broken", true); broken = true; }
             seen = time;
+            seenLength = length;
             return !broken;
         }
 
@@ -120,7 +131,9 @@ namespace Yotei
             Put(PatchFile, Config.Text(Patches.Combine(s, info.Patches, info.PatchVersion).Patch));
             Put(ConfigFile, Config.Text(next));
             config = next;
-            seen = File.GetLastWriteTimeUtc(ConfigFile);
+            var fileInfo = new FileInfo(ConfigFile);
+            seen = fileInfo.LastWriteTimeUtc;
+            seenLength = fileInfo.Length;
         }
         // Never leaves half a file.
         static void Put(string file, string text)
