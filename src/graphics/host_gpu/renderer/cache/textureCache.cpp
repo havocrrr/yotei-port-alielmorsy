@@ -1081,7 +1081,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 }
 
 ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
-                                          ImageId cached_id) {
+                                          ImageId cached_id, ImageId merged_id) {
 	auto& cached = m_slot_images[cached_id];
 	if ((!cached.info.IsDepth() && !requested.IsDepth()) ||
 	    cached.info.tile_mode != requested.tile_mode) {
@@ -1156,8 +1156,19 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	         : ImageViewOps::FormatsCompatible(vk::Format::eR8Uint, requested.pixel_format))) {
 		const auto plane_id = ReleaseStencil(cached_id);
 		return m_slot_images[plane_id].info.IsDepth()
-		           ? ResolveDepthOverlap(requested, binding, plane_id)
+		           ? ResolveDepthOverlap(requested, binding, plane_id, merged_id)
 		           : plane_id;
+	}
+	if (merged_id && merged_id != cached_id && cached.depth_id && !grow_depth &&
+	    !retain_cached_layout) {
+		auto& merged = m_slot_images[merged_id];
+		if (!merged.info.IsDepth() && !merged.depth_id &&
+		    merged.backing.samples == cached.backing.samples && cached.backing.samples == 1) {
+			RefreshImage(cached_id);
+			CopyImage(merged_id, cached_id);
+			RetireImage(cached_id);
+			return merged_id;
+		}
 	}
 	RefreshImage(cached_id);
 	auto info = requested;
@@ -1332,7 +1343,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
 	if (requested.data.address == cached.info.data.address &&
 	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
-		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id)) {
+		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id, merged_id)) {
+			if (merged_id && depth_id != merged_id && depth_id != cached_id) {
+				FreeImage(merged_id, true);
+			}
 			return {depth_id};
 		}
 		// Compare the levels both layouts store. A new texture at a recycled address can
