@@ -1,4 +1,5 @@
 #include "common/emulatorConfig.h"
+#include "common/stringUtils.h"
 #include "common/trophies.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "kernel/fileSystem.h"
@@ -291,7 +292,7 @@ static void RecordTrophyUnlock(TrophyState& state, int trophy_id, bool from_prog
 		earned.push_back(platinum_id);
 	}
 	if (!Trophies::SaveUnlockData(state.path, state.unlocks)) {
-		LOGF("[Trophy] could not save unlocks to %s\n", state.path.string().c_str());
+		LOGF("[Trophy] could not save unlocks to %s\n", Common::PathToString(state.path).c_str());
 	} else {
 		LOGF("[Trophy] recorded unlock %d: %s\n", trophy_id, found->second.name.c_str());
 	}
@@ -746,7 +747,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemPostEvent(int context, int handle,
 			} else if (changed &&
 			           !LibNpTrophy2::Trophies::SaveUnlockData(state->path, state->unlocks)) {
 				LOGF("[Trophy] could not save trophy progress to %s\n",
-				     state->path.string().c_str());
+				     Common::PathToString(state->path).c_str());
 			}
 		}
 	} else if (!uds_event.properties.integers.empty()) {
@@ -759,7 +760,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemPostEvent(int context, int handle,
 			}
 			if (result.trophies.empty() && result.stats_changed &&
 			    !LibNpTrophy2::Trophies::SaveUnlockData(state->path, state->unlocks)) {
-				LOGF("[Trophy] could not save progress to %s\n", state->path.string().c_str());
+				LOGF("[Trophy] could not save progress to %s\n", Common::PathToString(state->path).c_str());
 			}
 		}
 	}
