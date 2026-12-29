@@ -1836,11 +1836,12 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 		return PackIndirectD16(state, values, components, count, is_uint, is_sint);
 	};
 
-	// KYTY_SPIRV_FAST_FORMATS=0 bypasses the indirect formatted fast-path branch ladder
-	// (useful for isolating driver hangs/TDRs on NVIDIA GPUs).
+	// Default off: the indirect formatted fast-path branch ladder triggers 60s+ NVIDIA driver
+	// compile hangs on large PPSA26344 shaders (e.g. 720k-word tessellation/open-world pipelines).
+	// Set KYTY_SPIRV_FAST_FORMATS=1 to opt in.
 	static const bool fast_formats = [] {
 		const char* env = std::getenv("KYTY_SPIRV_FAST_FORMATS");
-		return env == nullptr || std::strcmp(env, "0") != 0;
+		return env != nullptr && std::strcmp(env, "1") == 0;
 	}();
 	if (!fast_formats) {
 		return fallback();

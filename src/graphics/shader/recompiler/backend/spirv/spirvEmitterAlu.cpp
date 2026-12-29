@@ -183,12 +183,24 @@ static bool FusesMad(const EmitterState& state) {
 	if (state.program.shader_hash == 0x204adac3bdbeb616ull) {
 		return true;
 	}
-	const auto* env = std::getenv("KYTY_FUSE_MAD");
+	struct FuseMadConfig {
+		bool enabled      = false;
+		bool fuse_compute = false;
+	};
+	static const FuseMadConfig config = [] {
+		const auto* env = std::getenv("KYTY_FUSE_MAD");
+		if (env == nullptr || std::strcmp(env, "0") == 0) {
+			return FuseMadConfig {};
+		}
+		return FuseMadConfig {.enabled      = true,
+		                      .fuse_compute = std::strcmp(env, "all") == 0 ||
+		                                      std::strcmp(env, "2") == 0};
+	}();
 	// Off by default: one unit in the last place already moved a floor() to another table row.
-	if (env == nullptr || std::strcmp(env, "0") == 0) {
+	if (!config.enabled) {
 		return false;
 	}
-	const bool fuse_compute = std::strcmp(env, "all") == 0 || std::strcmp(env, "2") == 0;
+	const bool fuse_compute = config.fuse_compute;
 	const auto& info = state.program.info;
 	if (info.bvh || info.bvh8 || info.ray_query) {
 		return false;
