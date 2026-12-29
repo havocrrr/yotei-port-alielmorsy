@@ -821,12 +821,29 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 	return result;
 }
 
+static bool SubgroupAlwaysFull(const EmitterState& state) {
+	if (state.program.stage != ShaderType::Compute || state.input_info.compute == nullptr) {
+		return false;
+	}
+	const auto& compute = *state.input_info.compute;
+	if (compute.dispatch_thread_dimensions != 0) {
+		return false;
+	}
+	const uint64_t group_threads = uint64_t {compute.threads_num[0]} *
+	                               uint64_t {compute.threads_num[1]} *
+	                               uint64_t {compute.threads_num[2]};
+	return group_threads != 0 && (group_threads % state.program.wave_size) == 0;
+}
+
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state       = ctx.state;
 	const auto flags       = inst.Flags<IR::DppMoveFlags>();
 	const auto type        = TypeId(state, inst.Arg(0).GetType());
 	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
-	const bool full_exec   = flags.fetch_inactive || inst.Arg(1).Resolve() == IR::Value(true);
+	// Only fetch-inactive or guaranteed-full compute waves bypass the active-lane mask: a
+	// logically full EXEC can still have inactive or nonexistent lanes in partial subgroups.
+	const bool full_exec   = flags.fetch_inactive ||
+	                         (inst.Arg(1).Resolve() == IR::Value(true) && SubgroupAlwaysFull(state));
 	uint32_t   shuffled    = 0;
 	uint32_t   target_lane = 0;
 	uint32_t   valid       = ConstantBool(state, true);
@@ -992,7 +1009,9 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto flags     = inst.Flags<IR::PermlaneFlags>();
-	const bool full_exec = flags.fetch_inactive || inst.Arg(3).Resolve() == IR::Value(true);
+	// Only fetch-inactive or guaranteed-full compute waves bypass the active-lane mask; see EmitDppMoveU32.
+	const bool full_exec = flags.fetch_inactive ||
+	                       (inst.Arg(3).Resolve() == IR::Value(true) && SubgroupAlwaysFull(state));
 	const auto lo        = inst.Arg(1).Resolve();
 	const auto hi        = inst.Arg(2).Resolve();
 	const bool identity =

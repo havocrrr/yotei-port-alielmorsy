@@ -1836,6 +1836,16 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 		return PackIndirectD16(state, values, components, count, is_uint, is_sint);
 	};
 
+	// KYTY_SPIRV_FAST_FORMATS=0 bypasses the indirect formatted fast-path branch ladder
+	// (useful for isolating driver hangs/TDRs on NVIDIA GPUs).
+	static const bool fast_formats = [] {
+		const char* env = std::getenv("KYTY_SPIRV_FAST_FORMATS");
+		return env == nullptr || std::strcmp(env, "0") != 0;
+	}();
+	if (!fast_formats) {
+		return fallback();
+	}
+
 	return EmitSelectBranch(
 	    state, is_f16x4, result_type, fast_f16x4, [&]() {
 		    return EmitSelectBranch(
