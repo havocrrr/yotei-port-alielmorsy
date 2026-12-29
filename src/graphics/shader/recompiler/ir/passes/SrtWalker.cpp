@@ -1650,7 +1650,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		                                       runtime.page_watchers, runtime.serve_load);
 		if (!t_assumed_nonzero || (end != nullptr && CanBindUnreached(plan, runtime))) break;
 		t_assume_nonzero = false;
-		gpu_words->clear();
+		if (gpu_words != nullptr) gpu_words->clear();
 	}
 	t_running_walker = nullptr;
 	t_gpu_words      = nullptr;
