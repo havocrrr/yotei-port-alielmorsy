@@ -548,24 +548,35 @@ void GpuTimer::Collect() {
 	     m_oldest = (m_oldest + 1) % Blocks) {
 		auto& block = m_blocks[m_oldest];
 		times.resize(block.spans.size() * 2);
-		const auto read = [&](uint32_t query, uint32_t count) {
-			RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-			                         m_pool, m_oldest * m_spans * 2 + query, count,
-			                         count * sizeof(uint64_t), &times[query], sizeof(uint64_t),
-			                         vk::QueryResultFlagBits::e64),
-			                     "read GPU timestamps");
+		const auto read = [&](uint32_t query, uint32_t count) -> bool {
+			const auto result = m_scheduler.Graphics().device.getQueryPoolResults(
+			    m_pool, m_oldest * m_spans * 2 + query, count, count * sizeof(uint64_t),
+			    &times[query], sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+			if (result == vk::Result::eNotReady) {
+				return false;
+			}
+			RequireVulkanSuccess(result, "read GPU timestamps");
+			return true;
 		};
 		if (GroupsEnabled()) [[unlikely]] {
 			// The end queries of groups are never written.
-			read(0, 2);
+			if (!read(0, 2)) {
+				return;
+			}
 			constexpr uint32_t BuffersPerList = 400; // About five frames, at every tenth statistics.
 			if (m_prints % 10 == 9 && m_listed < BuffersPerList) {
+				for (uint32_t i = 2; i < times.size(); i += 2) {
+					if (!read(i, 1)) {
+						return;
+					}
+				}
 				m_listed++;
-				for (uint32_t i = 2; i < times.size(); i += 2) read(i, 1);
 				ListGroups(block, times);
 			}
 		} else {
-			read(0, static_cast<uint32_t>(times.size()));
+			if (!read(0, static_cast<uint32_t>(times.size()))) {
+				return;
+			}
 		}
 		const auto idle_since = m_last_end;
 		// A submission can start before the last one ends, so count the overlap once.
@@ -679,14 +690,19 @@ void GpuTimer::CollectAsync(const Block& block, uint64_t begin, uint64_t end, ui
 		return;
 	}
 	std::array<uint64_t, 2> times {};
-	RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-	                         m_async_pool, m_async_oldest * 2, 2, sizeof(times), times.data(),
-	                         sizeof(uint64_t), vk::QueryResultFlagBits::e64),
-	                     "read GPU timestamps");
+	const auto              result = m_scheduler.Graphics().device.getQueryPoolResults(
+        m_async_pool, m_async_oldest * 2, 2, sizeof(times), times.data(), sizeof(uint64_t),
+        vk::QueryResultFlagBits::e64);
+	if (result == vk::Result::eNotReady) {
+		return;
+	}
+	RequireVulkanSuccess(result, "read GPU timestamps");
 	const auto after = std::max(end, m_async_spans.empty() ? 0 : m_async_spans.back().second);
-	m_async_busy += times[1] - times[0];
+	m_async_busy += times[1] > times[0] ? times[1] - times[0] : 0;
 	m_async_change += times[0] > after ? times[0] - after : 0;
-	m_async_spans.emplace_back(times[0], times[1]);
+	if (times[1] >= times[0]) {
+		m_async_spans.emplace_back(times[0], times[1]);
+	}
 	m_async_ticks[m_async_oldest] = 0;
 	m_async_oldest                = (m_async_oldest + 1) % AsyncBlocks;
 }

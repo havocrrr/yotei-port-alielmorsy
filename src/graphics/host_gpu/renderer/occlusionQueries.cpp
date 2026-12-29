@@ -62,8 +62,9 @@ void OcclusionQueries::PublishDumps() {
 			    static_cast<uint32_t>(std::min<uint64_t>(last - read, QUERY_COUNT - first));
 			RequireVulkanSuccess(
 			    m_device.getQueryPoolResults(m_pool, first, count, count * sizeof(uint64_t),
-				                             m_results.data() + first, sizeof(uint64_t),
-				                             vk::QueryResultFlagBits::e64),
+			                                 m_results.data() + first, sizeof(uint64_t),
+			                                 vk::QueryResultFlagBits::e64 |
+			                                     vk::QueryResultFlagBits::eWait),
 			    "vkGetQueryPoolResults");
 			m_device.resetQueryPool(m_pool, first, count);
 			read += count;
