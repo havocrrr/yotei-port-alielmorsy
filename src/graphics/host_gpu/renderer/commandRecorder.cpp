@@ -73,7 +73,7 @@ constexpr size_t   RingBytes    = size_t {32} << 20u;
 constexpr size_t   MaxPacket    = RingBytes / 8u; // Larger calls are made directly.
 constexpr size_t   Align        = 16;
 constexpr size_t   ClosureMax   = 96;   // The largest closure (static_assert in Packet::Commit).
-constexpr uint64_t PublishBytes = 4096; // Appended bytes that are published without a draw or dispatch.
+constexpr uint64_t PublishBytes = 16384; // Appended bytes that are published without a draw or dispatch.
 constexpr auto     SpinTime     = std::chrono::microseconds(1500); // How long the worker busy-waits before it sleeps.
 constexpr auto     StallWarning = std::chrono::seconds(3);
 
