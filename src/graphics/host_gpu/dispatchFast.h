@@ -141,13 +141,13 @@ inline const bool g_snorm_image_clears = [] {
 
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
 // of being detiled and loaded whole. KYTY_IMAGE_FILLS: 0 loads it, 1 clears, 2 also compares the memory
-// with the fill and counts what differs, 3 clears only by DCC and to NaN, as Ghost of Yotei does with its
-// motion vectors: loaded, 63 of 64 texels keep old numbers and get no camera motion. Off by default: with 3
-// the scene went black for good once, which a NaN in a temporal history would explain. Not constant for the
-// tests.
+// with the fill and counts what differs, 3 (default) clears only by DCC and to NaN, as Ghost of Yotei
+// does with its motion vectors: loaded, 63 of 64 texels keep old numbers and get no camera motion.
+// UpscaleGuard also sanitizes the motion-vector input of the game's own FSR3 PREPARE_INPUTS pass so NaN
+// cannot poison temporal history. KYTY_IMAGE_FILLS=0 disables it. Not constant for the tests.
 inline int g_image_fills = [] {
 	const char* value = std::getenv("KYTY_IMAGE_FILLS");
-	return value == nullptr ? 0 : std::atoi(value);
+	return value == nullptr ? 3 : std::atoi(value);
 }();
 
 // KYTY_KEEP_TARGETS=1 keeps what the card renders into in video memory: the collector leaves images whose

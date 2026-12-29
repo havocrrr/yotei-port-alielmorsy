@@ -489,13 +489,68 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 	const bool dlss =
 	    Config::Fsr3ToDlssEnabled() && Dlss::Capabilities() != nullptr && !Fsr::Enabled();
 	const auto& info = input.stage.module->info;
-	if (!dlss && (info.shader_hash != Fsr3::PREPARE_INPUTS || !FrameGeneration::Enabled())) {
+	if (!dlss && (info.shader_hash != Fsr3::PREPARE_INPUTS ||
+	              (!FrameGeneration::Enabled() && g_upscale_guard == 0))) {
 		return false;
 	}
 	const auto& resources = *input.stage.resources;
 	const auto  image     = [&](size_t index) { return resources.images[index].dwords.data(); };
 	switch (info.shader_hash) {
 		case Fsr3::PREPARE_INPUTS: {
+			if (!dlss && !FrameGeneration::Enabled()) {
+				if (resources.buffers.empty() || resources.images.size() <= 1u) {
+					return false;
+				}
+				Fsr3::Constants constants;
+				const auto      address =
+				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]).Base48();
+				Pssr::Request request {};
+				float         pre_exposure = m_fsr3_pre_exposure;
+				if (!m_context.GetBufferCache().HasGpuDirtyBytes(address, sizeof(constants)) &&
+				    LibKernel::Memory::TryReadBacking(address, &constants, sizeof(constants)) &&
+				    Fsr3::Translate(constants, pre_exposure, request)) {
+					auto&      cache   = m_context.GetTextureCache();
+					const auto resolve = [&](const uint32_t* words) {
+						ShaderRecompiler::IR::ImageResource resource {};
+						resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+						resource.numeric_class  = Prospero::TextureNumericClass::Float;
+						resource.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+						resource.read           = true;
+						resource.sample_access_only = false; // The view below has just one level.
+						ShaderRecompiler::IR::DescriptorValue value {};
+						std::copy_n(words, 8, value.dwords.begin());
+						value.dword_count                  = 8;
+						auto binding                       = ResolveTexture(resource, value);
+						binding.desc.view_info.level_count = 1;
+						binding.desc.view_info.min_lod     = 0;
+						BindImage(binding.image_id, false);
+						return binding;
+					};
+					auto binding = resolve(image(1));
+					if (binding.image_id) {
+						auto& previous = cache.GetImage(binding.image_id);
+						if (!previous.registered || previous.binding.needs_rebind) {
+							previous.binding = {};
+							binding          = resolve(image(1));
+						}
+					}
+					if (binding.image_id) {
+						binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
+						buffer.EndRendering();
+						const auto& view   = binding.desc.view_info;
+						const auto  extent = binding.desc.info.MipExtent(view.base_level);
+						const UpscaleGuard::Input motion {&cache.GetImage(binding.image_id), view,
+						                                  UpscaleGuard::Motion,
+						                                  std::min(extent.width, request.width),
+						                                  std::min(extent.height, request.height)};
+						m_upscale_guard.Check(m_context.GetCommandScheduler(), {&motion, 1},
+						                      request.motion_scale, request.width, request.height,
+						                      m_frame);
+					}
+					ResetBindings();
+				}
+				return false;
+			}
 			// A request still here met no accumulate pass that DLSS replaces, such as the sharpening
 			// one, so FSR3 needs all of its passes again.
 			m_fsr3_replaced &= !m_fsr3_request.has_value();
