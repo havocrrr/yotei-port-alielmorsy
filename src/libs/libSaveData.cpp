@@ -348,7 +348,8 @@ static bool valid_memory_range(const SaveDataMemoryData& data, size_t size) {
 // Replacing a flushed temporary file protects the
 // previous save if writing fails or the emulator exits partway through an update.
 static int write_save_file(const std::filesystem::path& path, const void* data, uint32_t size) {
-	const auto   temporary = std::filesystem::path(path.string() + ".tmp");
+	std::filesystem::path temporary = path;
+	temporary += ".tmp";
 	Common::File file;
 	if (!file.Create(temporary)) {
 		return SAVE_DATA_ERROR_INTERNAL;

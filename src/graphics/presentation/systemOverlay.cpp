@@ -1222,7 +1222,7 @@ struct SystemOverlay::Impl {
 			const auto& path = g_splash_paths[i];
 			auto image = std::make_unique<DdsImage>(graphics);
 			if (!image->Load(path)) {
-				LOGF("[Splash] could not load %s\n", path.string().c_str());
+				LOGF("[Splash] could not load %s\n", Common::PathToString(path).c_str());
 				FinishSplash();
 				return;
 			}
