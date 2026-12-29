@@ -958,10 +958,16 @@ bool CommandScheduler::HoldsWork() {
 }
 
 void CommandScheduler::CountWork() {
-	constexpr uint32_t WorkPerCheck = 16;
+	static const uint32_t WorkPerCheck = [] {
+		const char* env = std::getenv("KYTY_EARLY_SUBMIT_WORK");
+		if (env == nullptr || env[0] == '\0') {
+			return 64u;
+		}
+		return static_cast<uint32_t>(std::clamp(std::atoi(env), 1, 1024));
+	}();
 	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
 	// costs only time, for which more has to be recorded first.
-	constexpr uint32_t WorkInPass = 32;
+	const uint32_t WorkInPass = std::max<uint32_t>(32u, WorkPerCheck);
 	const bool in_passes = g_submit_in_pass == 1 || (g_submit_in_pass == 3 && m_trial_cuts);
 	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
 	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
