@@ -84,31 +84,6 @@
           "on": "0FB6B3E7EA32009090"
         }
       ]
-    },
-    {
-      "name": "World detail: medium",
-      "memory": [
-        {
-          "offset": "20382E4",
-          "off": "0000803F",
-          "on": "6666263F"
-        },
-        {
-          "offset": "20382E8",
-          "off": "00000000",
-          "on": "FFFFFFFF"
-        },
-        {
-          "offset": "20382EC",
-          "off": "00000000",
-          "on": "0AD7A33C"
-        },
-        {
-          "offset": "13B813C",
-          "off": "41BF0800000083F808",
-          "on": "41BF0500000083F805"
-        }
-      ]
     }
   ]
 }
