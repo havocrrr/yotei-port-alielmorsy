@@ -66,7 +66,6 @@ public:
 		m_lock.clear(std::memory_order_release);
 	}
 
-private:
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		return GetCurrentThreadId();
@@ -82,6 +81,8 @@ private:
 		EXIT("region tracking thread identity is unsupported on this platform\n");
 #endif
 	}
+
+private:
 
 	std::atomic_flag     m_lock = ATOMIC_FLAG_INIT;
 	std::atomic_uint32_t m_owner {0};
@@ -129,11 +130,15 @@ public:
 				changed.UnsetBits(closed);
 			}
 			m_closed.UnsetRange(start, end);
+			m_noted.UnsetRange(start, end);
 		}
 		if constexpr (enable) {
 			bits.SetRange(start, end);
 		} else {
 			bits.UnsetRange(start, end);
+			if constexpr (source == DirtySource::Cpu) {
+				WaitForStores();
+			}
 		}
 		noted(!changed.None());
 		if constexpr (source == DirtySource::Cpu) {
@@ -157,6 +162,9 @@ public:
 				RegionBits open(mask, start, end);
 				open.UnsetBits(m_closed);
 				m_closed.UnsetRange(start, end);
+				m_noted.UnsetRange(start, end);
+				// Before the bytes are read: the page may have been opened since a store to it began.
+				WaitForStores();
 				UpdateProtection<true, false>(open);
 			} else {
 				UpdateProtection<false, true>(mask);
@@ -191,6 +199,34 @@ public:
 		return !clean.None() || !all_closed;
 	}
 
+	// With the lock, once whoever uploads the range knows of its dirty pages: later stores past the
+	// protection of those that are closed need no lock.
+	void NoteStored(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (m_closed.All(start, end)) [[likely]] {
+			m_noted.SetRange(start, end);
+		}
+	}
+	// Without the lock: whether the range is noted. Then no upload reads its bytes until EndStore, and the
+	// caller stores right away, once. An upload takes the bits away and then waits for those that are at it.
+	// Either it sees the count or BeginStore sees the bits gone. GPU writes to a dirty page, and so readbacks
+	// over it, upload it first.
+	[[nodiscard]] bool BeginStore(uint64_t offset, uint64_t size) noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_noted.All(start, end)) {
+			return false;
+		}
+		const auto storing = m_storing.fetch_add(1);
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		m_storer.store(TrackingSpinLock::CurrentThread(), std::memory_order_relaxed);
+		if ((storing & UploadWaits) != 0 || !m_noted.All(start, end)) [[unlikely]] {
+			EndStore();
+			return false;
+		}
+		return true;
+	}
+	void EndStore() noexcept { m_storing.fetch_sub(1); }
+
 	void FetchCpuBits(uint64_t offset) const noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 		if (offset < TRACKER_REGION_SIZE) {
@@ -205,6 +241,28 @@ public:
 	TrackingSpinLock lock;
 
 private:
+	// With the lock, once no bit of m_noted is left for the pages in question.
+	void WaitForStores() noexcept {
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (m_storing.load() == 0) [[likely]] {
+			return;
+		}
+		// Stores to other pages of the region must not keep coming.
+		m_storing.fetch_or(UploadWaits);
+		LockBoost::Wait wait;
+		while (m_storing.load() != UploadWaits) {
+#if defined(__x86_64__) || defined(_M_X64)
+			_mm_pause();
+#elif defined(_M_ARM64)
+			__yield();
+#elif defined(__aarch64__)
+			asm volatile("yield");
+#endif
+			wait.Spin(m_storer);
+		}
+		m_storing.fetch_and(~UploadWaits);
+	}
+
 	// CPU-dirty pages are not write-watched, except those in m_closed; GPU-dirty pages are
 	// read-watched.
 	template <bool track, bool is_read>
@@ -241,6 +299,10 @@ private:
 	uint64_t     m_cpu_addr = 0;
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_closed; // CPU-dirty and write-watched.
+	RegionBits   m_noted;  // Of those, the ones that NoteStored was called for.
+	static constexpr uint32_t UploadWaits = 1u << 31u;
+	std::atomic<uint32_t> m_storing {0}; // Stores without the lock, of any noted page, and that bit.
+	std::atomic<uint32_t> m_storer {0};  // The thread of the last one.
 	RegionBits   m_gpu_dirty;
 };
 

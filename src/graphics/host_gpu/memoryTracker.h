@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <type_traits>
@@ -83,6 +84,10 @@ public:
 	template <typename Store, typename OnMarked>
 	[[nodiscard]] StorePastResult StorePast(uint64_t vaddr, uint64_t size, Store&& store,
 	                                        OnMarked&& on_marked) {
+		static const bool unlocked_stores = [] {
+			const char* value = std::getenv("KYTY_UNLOCKED_STORES");
+			return value == nullptr || value[0] != '0';
+		}();
 		ValidateRange(vaddr, size);
 		EXIT_IF(size == 0 || size > TRACKER_REGION_SIZE);
 		const auto offset = vaddr % TRACKER_REGION_SIZE;
@@ -90,6 +95,11 @@ public:
 		// Without a region the GPU thread could make one meanwhile.
 		auto* const lower = GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE);
 		auto* const upper = first != size ? GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE + 1u) : nullptr;
+		if (unlocked_stores && upper == nullptr && lower->BeginStore(offset, size)) [[likely]] {
+			const bool stored = store();
+			lower->EndStore();
+			return stored ? StorePastResult::AlreadyDirty : StorePastResult::NotStored;
+		}
 		// In ascending order, as ForEachUploadRange.
 		std::unique_lock lower_lock(lower->lock);
 		std::unique_lock<TrackingSpinLock> upper_lock;
@@ -112,6 +122,9 @@ public:
 			BumpCpuWriteEpoch();
 			on_marked(vaddr + first, size - first);
 			marked = true;
+		}
+		if (upper == nullptr) {
+			lower->NoteStored(offset, first);
 		}
 		return marked ? StorePastResult::MarkedDirty : StorePastResult::AlreadyDirty;
 	}
