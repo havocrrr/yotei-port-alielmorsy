@@ -717,6 +717,23 @@ struct DrainHook<Tag, Why, R(VKAPI_PTR*)(A...)> {
 
 // --- Command buffer life cycle.
 
+struct PushDescCache {
+	VkCommandBuffer             buffer = VK_NULL_HANDLE;
+	VkPipelineLayout            layout = VK_NULL_HANDLE;
+	uint32_t                    count  = 0;
+	std::vector<SetWrite>       writes;
+	std::vector<DescriptorInfo> infos;
+	bool                        valid = false;
+};
+
+thread_local std::array<PushDescCache, 2> g_push_desc_cache;
+
+void InvalidatePushDescCache() noexcept {
+	for (auto& slot: g_push_desc_cache) {
+		slot.valid = false;
+	}
+}
+
 VkResult VKAPI_PTR Hook_vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCommandBufferBeginInfo* info) {
 	if (IsRouted(buffer)) {
 		// The buffer was routed before it was begun (the worker owns the pool while it records the previous buffers): the
@@ -726,13 +743,16 @@ VkResult VKAPI_PTR Hook_vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCom
 			Packet                         packet(0);
 			packet.Commit([=] {
 				const VkResult result = g_real.vkBeginCommandBuffer(buffer, &copy);
+				InvalidatePushDescCache();
 				EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
 			});
 			return VK_SUCCESS;
 		}
 		g_recorder->Drain(Reason::Fallback);
 	}
-	return g_real.vkBeginCommandBuffer(buffer, info);
+	const VkResult result = g_real.vkBeginCommandBuffer(buffer, info);
+	InvalidatePushDescCache();
+	return result;
 }
 
 // Commands recorded after the end (invalid for Vulkan anyway) are not routed. The end is a packet (the worker ends the
@@ -1618,17 +1638,8 @@ bool BuildAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBi
 			const char* env = std::getenv("KYTY_DEDUP_PUSH_DESC");
 			return env == nullptr || env[0] != '0';
 		}();
-		struct PushDescCache {
-			VkCommandBuffer              buffer = VK_NULL_HANDLE;
-			VkPipelineLayout             layout = VK_NULL_HANDLE;
-			uint32_t                     count  = 0;
-			std::vector<SetWrite>        writes;
-			std::vector<DescriptorInfo>  infos;
-			bool                         valid  = false;
-		};
-		thread_local std::array<PushDescCache, 2> push_cache;
 		const size_t slot = native_point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1u : 0u;
-		auto&        last = push_cache[slot];
+		auto&        last = g_push_desc_cache[slot];
 		std::array<VkWriteDescriptorSet, MaxSetWrites> built; // Only the first `count` are used.
 		ExpandWrites(native_set, copies, count, infos, built.data());
 		if (native_set == VK_NULL_HANDLE) {

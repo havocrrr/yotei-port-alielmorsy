@@ -249,7 +249,8 @@ public:
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
 	// against earlier dispatches or bring their own.
 	[[nodiscard]] vk::CommandBuffer Native() const noexcept {
-		m_touched = true;
+		m_all_synced = false;
+		m_touched    = true;
 		return m_buffer;
 	}
 	// Around the dispatch commands. Consecutive dispatches that need no order share one barrier; a
