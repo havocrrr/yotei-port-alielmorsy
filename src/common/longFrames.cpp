@@ -1,13 +1,20 @@
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "common/longFrames.h"
 
 #include "common/common.h"
 #include "common/compileLimit.h"
+#include "common/debugCounters.h"
 #include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fmt/format.h>
 #include <functional>
 #include <iterator>
@@ -408,31 +415,256 @@ std::string Summary::Text() const {
 	return text;
 }
 
+struct ProfileConfig {
+	bool        enabled         = false;
+	bool        timestamps_only = false;
+	std::string dir;
+};
+
+const ProfileConfig& GetProfileConfig() {
+	static const ProfileConfig cfg = [] {
+		ProfileConfig c;
+		if (const char* env = std::getenv("KYTY_PROFILE_DIR"); env != nullptr && env[0] != '\0') {
+			c.enabled = true;
+			c.dir     = env;
+			if (const char* ts = std::getenv("KYTY_PROFILE_TIMESTAMPS_ONLY");
+			    ts != nullptr && ts[0] == '1') {
+				c.timestamps_only = true;
+			} else {
+				Common::DebugCounters::SetEnabled(true);
+			}
+		}
+		return c;
+	}();
+	return cfg;
+}
+
+struct CsvCounters {
+	uint64_t draws             = 0;
+	uint64_t indirect_draws    = 0;
+	uint64_t dispatches        = 0;
+	uint64_t submits           = 0;
+	uint64_t gpu_waits         = 0;
+	uint64_t gpu_wait_ns       = 0;
+	uint64_t gpu_faults        = 0;
+	uint64_t shaders_compiled  = 0;
+	uint64_t pipelines_created = 0;
+	uint64_t tex_upload_bytes  = 0;
+	uint64_t buf_upload_bytes  = 0;
+};
+
+CsvCounters ReadCsvCounters() noexcept {
+	using C = Common::DebugCounters::Counter;
+	return {
+	    .draws             = Common::DebugCounters::Get(C::Draws),
+	    .indirect_draws    = Common::DebugCounters::Get(C::IndirectDraws),
+	    .dispatches        = Common::DebugCounters::Get(C::Dispatches),
+	    .submits           = Common::DebugCounters::Get(C::QueueSubmits),
+	    .gpu_waits         = Common::DebugCounters::Get(C::GpuWaits),
+	    .gpu_wait_ns       = Common::DebugCounters::Get(C::GpuWaitNs),
+	    .gpu_faults        = Common::DebugCounters::Get(C::GpuFaults),
+	    .shaders_compiled  = Common::DebugCounters::Get(C::ShadersCompiled),
+	    .pipelines_created = Common::DebugCounters::Get(C::PipelinesCreated),
+	    .tex_upload_bytes  = Common::DebugCounters::Get(C::TextureUploadBytes),
+	    .buf_upload_bytes  = Common::DebugCounters::Get(C::BufferUploadBytes),
+	};
+}
+
+struct FrameCsvRow {
+	uint32_t    index              = 0;
+	double      at_s               = 0.0;
+	double      frame_ms           = 0.0;
+	float       paused_ms          = 0.0f;
+	float       submission_ms      = 0.0f;
+	float       gpu_ran_ms         = 0.0f;
+	float       gpu_nolist_ms      = 0.0f;
+	float       gpu_labels_ms      = 0.0f;
+	float       gpu_card_ms        = 0.0f;
+	float       gpu_readback_ms    = 0.0f;
+	float       gpu_ring_ms        = 0.0f;
+	float       gpu_drawthreads_ms = 0.0f;
+	float       gpu_protect_ms     = 0.0f;
+	float       gpu_pagelock_ms    = 0.0f;
+	float       gpu_recorder_ms    = 0.0f;
+	float       gpu_compile_ms     = 0.0f;
+	float       rec_submit_ms      = 0.0f;
+	float       rec_load_ms        = 0.0f;
+	float       game_ran_ms        = 0.0f;
+	float       game_wait_gpu_ms   = 0.0f;
+	float       game_readback_ms   = 0.0f;
+	float       game_files_ms      = 0.0f;
+	float       game_pagelock_ms   = 0.0f;
+	float       present_acquire_ms = 0.0f;
+	float       present_ms         = 0.0f;
+	uint64_t    upload_bytes       = 0;
+	uint64_t    file_bytes         = 0;
+	uint64_t    page_faults        = 0;
+	uint64_t    vram_alloc_bytes   = 0;
+	uint64_t    vram_free_bytes    = 0;
+	CsvCounters counters {};
+};
+
+std::vector<FrameCsvRow> g_csv_rows;
+
+void FlushProfileSession(const ProfileConfig& cfg, const std::string& summary_text) {
+	if (!cfg.enabled) {
+		return;
+	}
+	std::error_code       ec;
+	std::filesystem::path dir_path(cfg.dir);
+	std::filesystem::create_directories(dir_path, ec);
+
+	const auto csv_path = dir_path / "frames.csv";
+	if (FILE* f = std::fopen(csv_path.string().c_str(), "wb"); f != nullptr) {
+		std::string buf;
+		buf.reserve(std::min<size_t>(g_csv_rows.size(), 4096u) * 200u + 512u);
+		buf += "frame_idx,at_s,frame_ms,paused_ms,longest_submit_ms,"
+		       "gpu_ran_ms,gpu_nolist_ms,gpu_labels_ms,gpu_card_ms,gpu_readback_ms,gpu_ring_ms,"
+		       "gpu_drawthreads_ms,gpu_protect_ms,gpu_pagelock_ms,gpu_recorder_ms,gpu_compile_ms,"
+		       "rec_submit_ms,rec_load_ms,"
+		       "game_ran_ms,game_wait_gpu_ms,game_readback_ms,game_files_ms,game_pagelock_ms,"
+		       "present_acquire_ms,present_ms,"
+		       "upload_kb,file_kb,page_faults,vram_alloc_kb,vram_free_kb,"
+		       "draws,indirect_draws,dispatches,submits,gpu_waits,gpu_wait_ms,gpu_faults,"
+		       "shaders_compiled,pipelines_created,tex_upload_kb,buf_upload_kb\n";
+		for (const auto& r: g_csv_rows) {
+			fmt::format_to(
+			    std::back_inserter(buf),
+			    "{},{:.4f},{:.4f},{:.3f},{:.3f},"
+			    "{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
+			    "{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
+			    "{:.3f},{:.3f},"
+			    "{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
+			    "{:.3f},{:.3f},"
+			    "{},{},{},{},{},"
+			    "{},{},{},{},{},{:.3f},{},"
+			    "{},{},{},{}\n",
+			    r.index, r.at_s, r.frame_ms, r.paused_ms, r.submission_ms, r.gpu_ran_ms,
+			    r.gpu_nolist_ms, r.gpu_labels_ms, r.gpu_card_ms, r.gpu_readback_ms, r.gpu_ring_ms,
+			    r.gpu_drawthreads_ms, r.gpu_protect_ms, r.gpu_pagelock_ms, r.gpu_recorder_ms,
+			    r.gpu_compile_ms, r.rec_submit_ms, r.rec_load_ms, r.game_ran_ms,
+			    r.game_wait_gpu_ms, r.game_readback_ms, r.game_files_ms, r.game_pagelock_ms,
+			    r.present_acquire_ms, r.present_ms, r.upload_bytes >> 10u, r.file_bytes >> 10u,
+			    r.page_faults, r.vram_alloc_bytes >> 10u, r.vram_free_bytes >> 10u,
+			    r.counters.draws, r.counters.indirect_draws, r.counters.dispatches,
+			    r.counters.submits, r.counters.gpu_waits,
+			    static_cast<double>(r.counters.gpu_wait_ns) / 1e6, r.counters.gpu_faults,
+			    r.counters.shaders_compiled, r.counters.pipelines_created,
+			    r.counters.tex_upload_bytes >> 10u, r.counters.buf_upload_bytes >> 10u);
+			if (buf.size() >= (1u << 20u)) {
+				(void)std::fwrite(buf.data(), 1, buf.size(), f);
+				buf.clear();
+			}
+		}
+		if (!buf.empty()) {
+			(void)std::fwrite(buf.data(), 1, buf.size(), f);
+		}
+		(void)std::fclose(f);
+	}
+
+	const auto summary_path = dir_path / "long_frames.txt";
+	if (FILE* f = std::fopen(summary_path.string().c_str(), "wb"); f != nullptr) {
+		(void)std::fwrite(summary_text.data(), 1, summary_text.size(), f);
+		(void)std::fclose(f);
+	}
+}
+
 void OnFlip() {
-	static Sample last;
-	static double average_ms = 0;
-	const auto    now        = Take();
+	static Sample      last;
+	static CsvCounters last_counters;
+	static double      average_ms  = 0;
+	static uint32_t    frame_index = 0;
+	const auto&        cfg         = GetProfileConfig();
+	const auto         now         = Take();
+	const CsvCounters  now_counters =
+	    (cfg.enabled && !cfg.timestamps_only) ? ReadCsvCounters() : CsvCounters {};
 	if (last.ticks != 0) {
-		const auto ms = std::chrono::duration<double, std::milli>(now.time - last.time).count();
+		const auto ms      = std::chrono::duration<double, std::milli>(now.time - last.time).count();
 		const bool is_long = IsLong(ms, average_ms);
+		std::optional<Frame> compared;
+		if (is_long || (cfg.enabled && !cfg.timestamps_only)) [[unlikely]] {
+			compared = Compare(last, now);
+		}
 		{
 			std::scoped_lock lock(g_summary_mutex);
 			g_summary.Count(is_long, now.allocated != last.allocated || now.freed != last.freed);
+			if (cfg.enabled && !g_summary_printed) {
+				if (g_csv_rows.empty()) {
+					g_csv_rows.reserve(36000);
+				}
+				FrameCsvRow row {};
+				row.index    = ++frame_index;
+				row.at_s     = std::chrono::duration<double>(now.time - g_start).count();
+				row.frame_ms = ms;
+				row.paused_ms =
+				    now.paused_ns > last.paused_ns
+				        ? static_cast<float>(static_cast<double>(now.paused_ns - last.paused_ns) / 1e6)
+				        : 0.0f;
+				if (compared.has_value()) {
+					const auto& f          = *compared;
+					row.submission_ms      = f.submission_ms;
+					row.gpu_ran_ms         = f.Of(Who::Gpu, Part::Ran);
+					row.gpu_nolist_ms      = f.Of(Who::Gpu, Part::NoList);
+					row.gpu_labels_ms      = f.Of(Who::Gpu, Part::Labels);
+					row.gpu_card_ms        = f.Of(Who::Gpu, Part::Card);
+					row.gpu_readback_ms    = f.Of(Who::Gpu, Part::Readback);
+					row.gpu_ring_ms        = f.Of(Who::Gpu, Part::Ring);
+					row.gpu_drawthreads_ms = f.Of(Who::Gpu, Part::DrawThreads);
+					row.gpu_protect_ms     = f.Of(Who::Gpu, Part::Protect);
+					row.gpu_pagelock_ms    = f.Of(Who::Gpu, Part::PageLock);
+					row.gpu_recorder_ms    = f.Of(Who::Gpu, Part::Recorder);
+					row.gpu_compile_ms     = f.Of(Who::Gpu, Part::Compile);
+					row.rec_submit_ms      = f.Of(Who::Recorder, Part::Submit);
+					row.rec_load_ms        = f.Of(Who::Recorder, Part::Load);
+					row.game_ran_ms        = f.Of(Who::Game, Part::Ran);
+					row.game_wait_gpu_ms   = f.Of(Who::Game, Part::GpuThread);
+					row.game_readback_ms   = f.Of(Who::Game, Part::Readback);
+					row.game_files_ms      = f.Of(Who::Game, Part::Files);
+					row.game_pagelock_ms   = f.Of(Who::Game, Part::PageLock);
+					row.present_acquire_ms = f.Of(Who::Present, Part::Acquire);
+					row.present_ms         = f.Of(Who::Present, Part::Present);
+					row.upload_bytes       = f.upload_bytes;
+					row.file_bytes         = f.file_bytes;
+					row.page_faults        = f.page_faults;
+					row.vram_alloc_bytes   = f.allocated_bytes;
+					row.vram_free_bytes    = f.freed_bytes;
+					const auto diff = [](uint64_t a, uint64_t b) { return b > a ? b - a : 0ull; };
+					row.counters.draws          = diff(last_counters.draws, now_counters.draws);
+					row.counters.indirect_draws = diff(last_counters.indirect_draws, now_counters.indirect_draws);
+					row.counters.dispatches     = diff(last_counters.dispatches, now_counters.dispatches);
+					row.counters.submits        = diff(last_counters.submits, now_counters.submits);
+					row.counters.gpu_waits      = diff(last_counters.gpu_waits, now_counters.gpu_waits);
+					row.counters.gpu_wait_ns    = diff(last_counters.gpu_wait_ns, now_counters.gpu_wait_ns);
+					row.counters.gpu_faults     = diff(last_counters.gpu_faults, now_counters.gpu_faults);
+					row.counters.shaders_compiled =
+					    diff(last_counters.shaders_compiled, now_counters.shaders_compiled);
+					row.counters.pipelines_created =
+					    diff(last_counters.pipelines_created, now_counters.pipelines_created);
+					row.counters.tex_upload_bytes =
+					    diff(last_counters.tex_upload_bytes, now_counters.tex_upload_bytes);
+					row.counters.buf_upload_bytes =
+					    diff(last_counters.buf_upload_bytes, now_counters.buf_upload_bytes);
+				}
+				g_csv_rows.push_back(row);
+			}
 		}
 		if (is_long) [[unlikely]] {
-			Note(Compare(last, now));
+			Note(*compared);
 		}
 		average_ms = average_ms > 0 ? average_ms * 0.95 + ms * 0.05 : ms;
 	}
-	last = now;
+	last          = now;
+	last_counters = now_counters;
 }
 
 void PrintSummary() {
-	std::string text;
+	std::string          text;
+	const ProfileConfig& cfg = GetProfileConfig();
 	{
 		std::scoped_lock lock(g_summary_mutex);
 		g_summary_printed = true;
 		text              = g_summary.Text();
+		FlushProfileSession(cfg, text);
 	}
 	Log::WriteToConsoleAndLog(text);
 }
