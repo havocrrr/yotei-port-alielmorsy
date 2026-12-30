@@ -292,9 +292,10 @@ static bool IsTreeWithHeader(uint64_t shader, uint32_t stride, uint64_t address,
 }
 
 static vk::DescriptorBufferInfo
-NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
-                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
-                    std::span<const BufferCache::Part> written_parts) {
+NativeStorageBufferFast(BufferCache& buffer_cache, uint64_t alignment, uint64_t max_range,
+                        bool sync_raw, const PreparedBindings::BufferSource& source,
+                        const ShaderRecompiler::IR::BufferResource& resource,
+                        uint32_t& buffer_offset, std::span<const BufferCache::Part> written_parts) {
 	buffer_offset = 0;
 
 	const auto& [address, size, id] = source;
@@ -302,24 +303,21 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
 		return {nullptr, 0, vk::WholeSize};
 	}
-	const auto& graphics  = context.GetGraphics();
-	const auto  alignment = graphics.StorageMinAlignment();
-	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
+	if (size > max_range) {
 		EXIT("storage buffer range is unsupported\n");
 	}
-	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
+	auto [buffer, offset] = buffer_cache.ObtainBuffer(
 	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, written_parts);
+	    resource.formatted || (resource.read && sync_raw), id, written_parts);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
 	if (adjustment >= 256 || size > max_range - adjustment) {
 		EXIT("storage buffer offset adjustment is unsupported\n");
 	}
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (resource.written) {
-		context.GetBufferCache().NoteWriteToImages(address, size);
+		buffer_cache.NoteWriteToImages(address, size);
 	}
 	return result;
 }
@@ -1829,7 +1827,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	std::optional<CheckedParts> checked; // Only for the check mode of the written parts.
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
-	          prepared.shader_data.end(), 0);
+	          prepared.shader_data.begin() +
+	              std::max(layout.memory_offset_dword, layout.MemorySizeDword()),
+	          0);
+	auto&      buffer_cache       = m_context.GetBufferCache();
+	const auto& graphics          = m_context.GetGraphics();
+	const auto alignment          = graphics.StorageMinAlignment();
+	const auto max_range          = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	const bool sync_raw           = Config::SyncRawImageBuffersEnabled();
+	const bool written_parts_en   = WrittenPartsEnabled();
+	const int  written_parts_mode = WrittenPartsMode();
+	const bool wait_touch         = WaitLog::g_touch;
 	auto pack_memory_offset = [&](uint32_t index, uint32_t offset) {
 		const auto dword = layout.memory_offset_dword + index / 4u;
 		const auto shift = (index % 4u) * 8u;
@@ -1855,31 +1863,32 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			if (descriptor.NumRecords() == 1u && descriptor.Stride() == prepared.buffer_sources[index].size) {
 				written_parts = WrittenParts(program.shader_hash, descriptor.Stride());
 			} else if (const auto& source = prepared.buffer_sources[index];
-			           WrittenPartsEnabled() &&
+			           written_parts_en &&
 			           IsTreeWithHeader(program.shader_hash, descriptor.Stride(), source.address, source.size))
 			    [[unlikely]] {
 				nodes         = {0x100u, static_cast<uint32_t>(source.size) - 0x100u};
 				written_parts = {&nodes, 1};
-			} else if (const auto end = WrittenPartsEnabled() ? StoredEnd(program.shader_hash, resource,
-			                                                                 descriptor, source.size)
-			                                                     : 0u;
+			} else if (const auto end = written_parts_en ? StoredEnd(program.shader_hash, resource,
+			                                                         descriptor, source.size)
+			                                             : 0u;
 			           end != 0u) [[unlikely]] {
 				nodes         = {0u, end};
 				written_parts = {&nodes, 1};
 			}
 		}
-		if (WrittenPartsMode() == 2 && resource.written) [[unlikely]] {
+		if (written_parts_mode == 2 && resource.written) [[unlikely]] {
 			const auto& [address, size, id] = prepared.buffer_sources[index];
 			if (!checked) checked.emplace();
 			if (size != 0) (written_parts.empty() ? checked->written : checked->unwritten).Add(address, size);
 			for (const auto& part: written_parts) checked->written.Add(address + part.offset, part.size);
 			written_parts = {};
 		}
-		if (WaitLog::g_touch) [[unlikely]] {
+		if (wait_touch) [[unlikely]] {
 			WaitLog::t_binding = index;
 		}
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset, written_parts);
+		prepared.buffers[index] = NativeStorageBufferFast(
+		    buffer_cache, alignment, max_range, sync_raw, prepared.buffer_sources[index], resource,
+		    buffer_offset, written_parts);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
