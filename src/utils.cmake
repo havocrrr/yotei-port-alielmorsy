@@ -82,6 +82,10 @@ if(KYTY_CLANG_CL)
 	string(REGEX REPLACE "/MD" "/MT" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
 			
 	set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /utf-8 /Oy- /clang:-march=x86-64-v3 /clang:-ffp-contract=off /wd4244 /wd4305 /wd4800 /wd4345")
+	if(KYTY_NATIVE_ARCH)
+		# Later -march wins over x86-64-v3 above; FMA contraction stays off.
+		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /clang:-march=native")
+	endif()
   
 	if(KYTY_WARNINGS_ARE_ERRORS)
 		#set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /WX")
