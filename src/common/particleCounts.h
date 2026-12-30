@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -385,9 +386,15 @@ inline void NoteCopy(Slot& slot, const Handover& handed, uint32_t count,
 [[nodiscard]] inline Reason ReasonToWait(uint64_t emitter, uint64_t definition, const Ledger& ledger,
                                          uint32_t capacity, uint32_t given, bool cut,
                                          bool lacks_box) noexcept {
+	static const bool allow_keep_alive = [] {
+		const char* v = std::getenv("KYTY_PARTICLE_KEEP_ALIVE");
+		return v != nullptr && v[0] == '1';
+	}();
 	if (cut) return Maximum;
 	// A step that spawned less than nothing was of that kind, whatever the emitter does now.
-	if ((At<uint32_t>(definition + 0x168) == 4 && At<uint8_t>(emitter + 0x90) == 0) || capacity < given)
+	if ((!allow_keep_alive && At<uint32_t>(definition + 0x168) == 4 &&
+	     At<uint8_t>(emitter + 0x90) == 0) ||
+	    capacity < given)
 		return KeepAlive;
 	if (g_layout.v2) {
 		// It queues a job that copies the particles for the CPU, with the count of the record.
