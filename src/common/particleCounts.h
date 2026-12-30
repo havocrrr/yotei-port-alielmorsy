@@ -37,6 +37,16 @@ enum class Mode : uint8_t { Off, On, Check };
 constexpr uint64_t AliveOffset = 0x04;
 // Of an emitter's constants, which its shaders read through their first user data.
 constexpr uint64_t CapacityOffset = 0x2c, CountOffset = 0x30;
+// Where a version of the game keeps what is read here, as far as they differ. The record, the type of an
+// emitter, its parent and the list of its effect lie at the same places in both.
+struct Layout {
+	uint64_t capacity = CapacityOffset, count = CountOffset; // Of the constants.
+	uint64_t maximum  = 0xbc;                                // Of the definition.
+	uint64_t attached = 0x1a8;                               // Of the emitter: how many effects are attached.
+	bool     v2       = false;                               // 02.002.000.
+};
+constexpr Layout Layout2002 {.capacity = 0xa4, .count = 0xa8, .maximum = 0xc0, .attached = 0x188, .v2 = true};
+inline Layout    g_layout {}; // Set before the game runs.
 // Of a record: the lowest and the highest corner around its particles, as the words of floats.
 using Box = std::array<uint32_t, 6>;
 constexpr std::array<uint64_t, 6> BoxOffsets {0x10, 0x14, 0x18, 0x24, 0x28, 0x2c};
@@ -349,7 +359,7 @@ inline void NoteCopy(Slot& slot, const Handover& handed, uint32_t count,
 // It moves what is attached to the emitter: an effect or a list of them.
 [[nodiscard]] inline bool ReadsBox(uint64_t emitter, uint64_t definition) noexcept {
 	return At<uint32_t>(definition + 0x80) == 1 &&
-	       (At<uint64_t>(emitter + 0xb8) != UINT64_MAX || At<int32_t>(emitter + 0x1a8) > 0);
+	       (At<uint64_t>(emitter + 0xb8) != UINT64_MAX || At<int32_t>(emitter + g_layout.attached) > 0);
 }
 
 // Whether an emitter of the same effect spawns from the old particles of this one.
@@ -362,7 +372,8 @@ inline void NoteCopy(Slot& slot, const Handover& handed, uint32_t count,
 	auto       other = At<uint64_t>(effect + 0x60);
 	for (uint32_t i = 0; other != 0 && i < 256; ++i, other = At<uint64_t>(other + 0xf8)) {
 		const auto its = At<uint64_t>(other + 0x30);
-		if (At<uint32_t>(its + 0x168) == 1 &&
+		// 02.002.000 also has emitters of other types that take their number from one named there.
+		if ((g_layout.v2 || At<uint32_t>(its + 0x168) == 1) &&
 		    (At<uint64_t>(other + 0x40) == emitter || At<uint64_t>(its + 0x170) == name)) {
 			return true;
 		}
@@ -378,8 +389,13 @@ inline void NoteCopy(Slot& slot, const Handover& handed, uint32_t count,
 	// A step that spawned less than nothing was of that kind, whatever the emitter does now.
 	if ((At<uint32_t>(definition + 0x168) == 4 && At<uint8_t>(emitter + 0x90) == 0) || capacity < given)
 		return KeepAlive;
-	if (At<uint32_t>(definition + 0xb8) == 0) return List1c;
-	if (At<uint32_t>(definition + 0x220) == 0) return List20;
+	if (g_layout.v2) {
+		// It queues a job that copies the particles for the CPU, with the count of the record.
+		if (At<int32_t>(definition + 0x18c) != -1) return List1c;
+	} else {
+		if (At<uint32_t>(definition + 0xb8) == 0) return List1c;
+		if (At<uint32_t>(definition + 0x220) == 0) return List20;
+	}
 	if (lacks_box) return BoxCentre;
 	if (ledger.age >= Ledger::MaxAge) return Overdue;
 	if (HasChildren(emitter, definition)) return Children;
@@ -405,9 +421,9 @@ template <typename Closed>
 		return closed(record + AliveOffset) ? wait(NoRoom) : load();
 	}
 	const auto definition = At<uint64_t>(emitter + 0x30);
-	const auto capacity   = At<uint32_t>(constants + CapacityOffset);
-	const auto given      = At<uint32_t>(constants + CountOffset);
-	const auto maximum    = At<uint32_t>(definition + 0xbc);
+	const auto capacity   = At<uint32_t>(constants + g_layout.capacity);
+	const auto given      = At<uint32_t>(constants + g_layout.count);
+	const auto maximum    = At<uint32_t>(definition + g_layout.maximum);
 	const bool cut        = maximum != 0 && capacity >= maximum;
 	const bool check      = g_mode == Mode::Check;
 	auto&      ledger     = slot->ledger;

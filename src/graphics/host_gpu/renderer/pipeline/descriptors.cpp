@@ -1790,7 +1790,7 @@ static void CopyParticleCount(BufferCache& cache, const ShaderStageRuntime& runt
 		return;
 	}
 	auto&      stats = ParticleCounts::g_stats;
-	const auto index = ShaderRecompiler::IR::FindTableWord(*runtime.plan, 0, ParticleCounts::CountOffset);
+	const auto index = ShaderRecompiler::IR::FindTableWord(*runtime.plan, 0, static_cast<uint32_t>(ParticleCounts::g_layout.count));
 	if (index >= snapshot.flattened_srt.size()) {
 		ParticleCounts::Add(stats.no_word);
 		return;
