@@ -6,6 +6,7 @@
 #include <array>
 #include <initializer_list>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -115,8 +116,10 @@ bool IsHandle(ValueOpcode op) {
 class Graph {
 public:
 	// `waves`: the program of the blocks, if operations on whole waves count as equal in all lanes.
-	explicit Graph(const BlockList& list, const Program* waves = nullptr)
-	    : blocks(list), m_waves(waves) {
+	// `agreed`: votes that all live lanes agree on.
+	explicit Graph(const BlockList& list, const Program* waves = nullptr,
+	               std::unordered_set<const Inst*> agreed = {})
+	    : blocks(list), m_waves(waves), m_agreed(std::move(agreed)) {
 		for (uint32_t i = 0; i < blocks.size(); i++) {
 			m_index.emplace(blocks[i], i);
 			for (const auto& inst: *blocks[i]) {
@@ -131,6 +134,7 @@ public:
 	[[nodiscard]] uint32_t Index(const Inst* inst) const { return m_insts.at(inst); }
 	[[nodiscard]] size_t   InstCount() const { return m_insts.size(); }
 	[[nodiscard]] uint32_t Order(uint32_t block) const { return m_order[block]; }
+	[[nodiscard]] uint32_t Dominator(uint32_t block) const { return m_idom[block]; }
 
 	[[nodiscard]] bool Dominates(uint32_t dominator, uint32_t block) const {
 		while (m_order[block] != None && m_order[block] > m_order[dominator]) block = m_idom[block];
@@ -229,12 +233,14 @@ private:
 			pending.pop_back();
 			for (const auto& use: inst->Uses()) {
 				if (m_waves != nullptr && IsOfWholeWave(use.user->GetOpcode())) continue;
+				if (m_agreed.contains(use.user)) continue;
 				if (m_insts.contains(use.user)) mark(use.user);
 			}
 		}
 	}
 
 	const Program*                             m_waves;
+	std::unordered_set<const Inst*>            m_agreed;
 	std::unordered_map<const Block*, uint32_t> m_index;
 	std::unordered_map<const Inst*, uint32_t>  m_insts;
 	std::vector<uint32_t>                      m_order; // Reverse postorder; None if unreachable.
@@ -243,17 +249,23 @@ private:
 };
 
 // Follows a lane whose own `predicate` is false from `branch` through the code behind `target` until
-// it reaches `skip`. A value from before the branch stands for what it held at the branch.
+// it reaches `skip`. A value from before the branch stands for what it held at the branch. If the branch does
+// not lead to `skip` itself, the lane must arrive with the same values on all ways there.
 class Bystander {
 public:
 	Bystander(const Graph& graph, uint32_t branch, uint32_t target, uint32_t skip, Value predicate)
 	    : m_graph(graph), m_branch(branch), m_target(target), m_skip(skip),
-	      m_inside(graph.blocks.size()), m_facts(graph.InstCount()) {
+	      m_inside(graph.blocks.size()) {
 		Assume(predicate, false);
 	}
 
-	bool GetsNothing() {
-		if (!FindRegion()) return false;
+	bool GetsNothing() { return WhyNot() == nullptr; }
+
+	// What the lane gets after all, or null.
+	const char* WhyNot() {
+		m_arrives = FindRegion();
+		if (!m_arrives) return "the code can end without coming to where a lane goes that skips it";
+		m_facts.resize(m_graph.InstCount());
 		for (bool changed = true; changed;) {
 			changed = false;
 			for (const auto block: m_region) {
@@ -266,10 +278,14 @@ public:
 				}
 			}
 		}
-		return std::ranges::none_of(m_region, [&](auto block) { return Writes(block); }) &&
-		       ArrivesUnchanged();
+		if (std::ranges::any_of(m_region, [&](auto block) { return Writes(block); })) {
+			return "a lane that skips the code writes in it";
+		}
+		return ArrivesUnchanged() ? nullptr : "a value differs for a lane that skips the code";
 	}
 
+	// Whether all ways through the code lead to `skip`. After GetsNothing.
+	[[nodiscard]] bool Arrives() const { return m_arrives; }
 	// Whether the block is behind `target` and in front of `skip`. After GetsNothing.
 	[[nodiscard]] bool Inside(uint32_t block) const { return m_inside[block]; }
 
@@ -414,19 +430,19 @@ private:
 		};
 		for (const auto& phi: *m_graph.blocks[m_skip]) {
 			if (phi.GetOpcode() != ValueOpcode::Phi) break;
-			std::optional<Value> skipped;
-			for (size_t i = 0; i < phi.NumArgs(); i++) {
-				if (m_graph.Index(phi.PhiBlock(i)) == m_branch) skipped = phi.Arg(i);
-			}
-			if (!skipped) return false;
+			Fact arrived;
 			for (size_t i = 0; i < phi.NumArgs(); i++) {
 				const auto from = m_graph.Index(phi.PhiBlock(i));
-				if (m_inside[from] && !unchanged(phi.Arg(i), *skipped, from)) return false;
+				if (from == m_branch) arrived = Meet(arrived, Fact::Of(AtBranch(phi.Arg(i))));
+				if (m_inside[from]) arrived = Meet(arrived, Seen(phi.Arg(i), from));
 			}
+			if (arrived.kind == Fact::Kind::Any) return false;
 		}
-		// Values of a loop around the branch that are used after it.
+		const auto ways  = m_graph.blocks[m_branch]->ImmSuccessors();
+		const bool skips = std::ranges::find(ways, m_graph.blocks[m_skip]) != ways.end();
+		// Values that are used after the code, which are those of a loop around the branch if the lane can skip.
 		for (const auto block: m_region) {
-			if (!m_graph.Dominates(block, m_branch)) continue;
+			if (skips && !m_graph.Dominates(block, m_branch)) continue;
 			for (const auto& inst: *m_graph.blocks[block]) {
 				const bool leaves = std::ranges::any_of(inst.Uses(), [&](const Use& use) {
 					const auto* user = use.user;
@@ -437,7 +453,7 @@ private:
 				});
 				const Value value(const_cast<Inst*>(&inst));
 				if (leaves && !std::ranges::all_of(exits, [&](auto exit) {
-					    return unchanged(value, value, exit);
+					    return skips ? unchanged(value, value, exit) : Seen(value, exit).kind != Fact::Kind::Any;
 				    })) {
 					return false;
 				}
@@ -450,6 +466,7 @@ private:
 	uint32_t                                          m_branch;
 	uint32_t                                          m_target;
 	uint32_t                                          m_skip;
+	bool                                              m_arrives = false;
 	std::vector<bool>                                 m_inside;
 	std::vector<uint32_t>                             m_region;
 	std::vector<Fact>                                 m_facts; // By instruction, for the region.
@@ -457,6 +474,13 @@ private:
 	std::unordered_map<const Inst*, Value>            m_at_branch;
 	std::unordered_map<uint32_t, std::vector<bool>>   m_sees_old;
 };
+
+bool IsVote(const Inst& inst) {
+	if (inst.GetOpcode() != ValueOpcode::ConditionRef) return false;
+	const auto kind = inst.Flags<CFG::BranchCondition>();
+	return kind == CFG::BranchCondition::ExecNonZero || kind == CFG::BranchCondition::VccNonZero ||
+	       kind == CFG::BranchCondition::SccNonZero;
+}
 
 // A vote that decides a branch, and where the wave goes after a yes and after a no.
 struct Vote {
@@ -474,33 +498,191 @@ std::optional<Vote> VoteOf(const Graph& graph, const Block& block) {
 		std::swap(vote.target, vote.skip);
 		vote.inst = vote.inst->Arg(0).Resolve().TryInstruction();
 	}
-	if (vote.inst == nullptr || vote.inst->GetOpcode() != ValueOpcode::ConditionRef) return {};
-	const auto kind = vote.inst->Flags<CFG::BranchCondition>();
-	if (kind != CFG::BranchCondition::ExecNonZero && kind != CFG::BranchCondition::VccNonZero &&
-	    kind != CFG::BranchCondition::SccNonZero) {
-		return {};
-	}
+	if (vote.inst == nullptr || !IsVote(*vote.inst)) return {};
 	return vote;
 }
 
+const char* WhyNotNothing(const Graph& graph, uint32_t branch, const Vote& vote) {
+	return Bystander(graph, branch, vote.target, vote.skip, vote.inst->Arg(0)).WhyNot();
+}
 bool GetsNothing(const Graph& graph, uint32_t branch, const Vote& vote) {
-	return Bystander(graph, branch, vote.target, vote.skip, vote.inst->Arg(0)).GetsNothing();
+	return WhyNotNothing(graph, branch, vote) == nullptr;
 }
 
 bool DecidesOnlyBranches(const Inst& vote) {
-	std::vector<const Inst*> pending {&vote};
-	while (!pending.empty()) {
-		const auto* value = pending.back();
-		pending.pop_back();
-		for (const auto& use: value->Uses()) {
+	std::vector<const Inst*> flags {&vote};
+	for (size_t i = 0; i < flags.size(); i++) {
+		for (const auto& use: flags[i]->Uses()) {
 			const auto op = use.user->GetOpcode();
 			if (op == ValueOpcode::Reference) continue;
-			if (op != ValueOpcode::LogicalNot && op != ValueOpcode::Identity) return false;
-			pending.push_back(use.user);
+			if (op != ValueOpcode::LogicalNot && op != ValueOpcode::Identity && op != ValueOpcode::Phi &&
+			    op != ValueOpcode::LogicalAnd && op != ValueOpcode::LogicalOr) {
+				return false;
+			}
+			if (std::ranges::find(flags, use.user) == flags.end()) flags.push_back(use.user);
 		}
 	}
 	return true;
 }
+
+// Whether a lane in which `value` is true is sure to have been one in which `condition` was.
+class Implication {
+public:
+	Implication(const Graph& graph, const Inst& condition)
+	    : m_graph(graph), m_condition(condition), m_from(graph.Index(condition.Parent())) {}
+
+	bool Holds(Value value) {
+		value            = value.Resolve();
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return value == Value(false);
+		if (inst == &m_condition) return true;
+		// Past its block, no value is left of an earlier round in which the condition was another one.
+		if (!m_graph.Dominates(m_from, m_graph.Index(inst->Parent()))) return false;
+		if (inst->GetOpcode() == ValueOpcode::LogicalAnd) return Holds(inst->Arg(0)) || Holds(inst->Arg(1));
+		if (inst->GetOpcode() != ValueOpcode::Phi || std::ranges::find(m_refuted, inst) != m_refuted.end()) {
+			return false;
+		}
+		if (std::ranges::find(m_assumed, inst) != m_assumed.end()) return true; // By the round before.
+		const auto size = m_assumed.size();
+		m_assumed.push_back(inst);
+		for (size_t i = 0; i < inst->NumArgs(); i++) {
+			if (Holds(inst->Arg(i))) continue;
+			m_assumed.resize(size);
+			m_refuted.push_back(inst);
+			return false;
+		}
+		return true;
+	}
+
+private:
+	const Graph&             m_graph;
+	const Inst&              m_condition;
+	uint32_t                 m_from;
+	std::vector<const Inst*> m_assumed;
+	std::vector<const Inst*> m_refuted;
+};
+
+// Whether the lanes in which `live` is true all have the same `value`, if any of them has it.
+bool AgreesWhereLive(const Graph& waves, Value live, Value value) {
+	value            = value.Resolve();
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || !waves.Varies(value) || Implication(waves, *inst).Holds(live)) return true;
+	return inst->GetOpcode() == ValueOpcode::LogicalAnd && AgreesWhereLive(waves, live, inst->Arg(0)) &&
+	       AgreesWhereLive(waves, live, inst->Arg(1));
+}
+
+// The votes on a condition that is the same in all live lanes, where a vote before made sure that there are
+// some. S_CBRANCH_VCCNZ on a compare of scalars, which the guest made with a vector instruction.
+std::unordered_set<const Inst*> FindAgreedVotes(const Graph& waves) {
+	const auto agreed = [&](uint32_t block, const Inst& vote) {
+		while (waves.Dominator(block) != None && waves.Dominator(block) != block) {
+			const auto before = waves.Dominator(block);
+			const auto live   = VoteOf(waves, *waves.blocks[before]);
+			if (live && live->target == block && live->skip != block &&
+			    waves.blocks[block]->ImmPredecessors().size() == 1u &&
+			    AgreesWhereLive(waves, live->inst->Arg(0), vote.Arg(0))) {
+				return true;
+			}
+			block = before;
+		}
+		return false;
+	};
+	std::unordered_set<const Inst*> result;
+	for (uint32_t i = 0; i < waves.blocks.size(); i++) {
+		for (const auto& inst: *waves.blocks[i]) {
+			if (IsVote(inst) && waves.Varies(inst.Arg(0)) && agreed(i, inst)) result.insert(&inst);
+		}
+	}
+	return result;
+}
+
+// The condition of the branch of `at` if control comes from `from`, where the votes of the guest have become
+// flags that are tested later.
+class Arrival {
+public:
+	Arrival(const Graph& graph, const Block& at, const Block& from) : m_graph(graph), m_at(at), m_from(from) {
+		const auto& terminator = from.terminator;
+		if (terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
+		    terminator.true_block == terminator.false_block) {
+			return;
+		}
+		m_is_decided = terminator.true_block == &at;
+		m_decided    = from.Condition().Resolve().TryInstruction();
+		while (m_decided != nullptr && m_decided->GetOpcode() == ValueOpcode::LogicalNot) {
+			m_is_decided = !m_is_decided;
+			m_decided    = m_decided->Arg(0).Resolve().TryInstruction();
+		}
+	}
+
+	// Whether the wave takes the same way however its lanes are grouped, as far as lanes notice.
+	bool IsHarmless() {
+		if (&m_at == &m_from) return false;
+		if (Is(m_at.Condition(), false)) return true;
+		if (!m_fits) return false;
+		if (m_votes.empty()) return true;
+		if (m_from.terminator.kind != CFG::TerminatorKind::Branch ||
+		    std::ranges::any_of(m_votes, [&](const Inst* vote) { return vote != m_votes[0]; })) {
+			return false;
+		}
+		// Up to the first block that all ways lead to.
+		const auto            branch = m_graph.Index(&m_from), target = m_graph.Index(&m_at);
+		std::vector<uint32_t> later;
+		for (uint32_t block = 0; block < m_graph.blocks.size(); block++) {
+			if (m_graph.Order(block) != None && m_graph.Order(block) > m_graph.Order(target)) later.push_back(block);
+		}
+		std::ranges::sort(later, {}, [&](uint32_t block) { return m_graph.Order(block); });
+		for (const auto skip: later) {
+			Bystander lane(m_graph, branch, target, skip, m_votes[0]->Arg(0));
+			if (lane.GetsNothing()) return true;
+			if (lane.Arrives()) return false;
+		}
+		return false;
+	}
+
+private:
+	// The value if it is known, else notes the votes it depends on. `before`: at the end of `from`.
+	std::optional<bool> Is(Value value, bool before) {
+		value            = value.Resolve();
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return value.U1();
+		if (inst == m_decided) return m_is_decided;
+		const auto op = inst->GetOpcode();
+		if (op == ValueOpcode::Phi && !before && inst->Parent() == &m_at) {
+			for (size_t i = 0; i < inst->NumArgs(); i++) {
+				if (inst->PhiBlock(i) == &m_from) return Is(inst->Arg(i), true);
+			}
+		} else if (op == ValueOpcode::LogicalNot) {
+			const auto is = Is(inst->Arg(0), before);
+			return is ? std::optional(!*is) : std::nullopt;
+		} else if (op == ValueOpcode::LogicalAnd || op == ValueOpcode::LogicalOr) {
+			const bool absorbing = op == ValueOpcode::LogicalOr;
+			const auto votes     = m_votes.size();
+			const bool fits      = m_fits;
+			const auto a = Is(inst->Arg(0), before), b = Is(inst->Arg(1), before);
+			if (a == absorbing || b == absorbing) {
+				m_votes.resize(votes);
+				m_fits = fits;
+				return absorbing;
+			}
+			return a && b ? std::optional(!absorbing) : std::nullopt;
+		}
+		if (!m_graph.Varies(value) || op == ValueOpcode::UndefU1) return std::nullopt;
+		if (IsVote(*inst) && inst->Parent() == &m_from) {
+			m_votes.push_back(inst);
+		} else {
+			m_fits = false;
+		}
+		return std::nullopt;
+	}
+
+	const Graph&             m_graph;
+	const Block&             m_at;
+	const Block&             m_from;
+	const Inst*              m_decided    = nullptr; // What the branch of `from` tells.
+	bool                     m_is_decided = false;
+	std::vector<const Inst*> m_votes;
+	bool                     m_fits = true;
+};
 
 Inst* Producer(Value value, ValueOpcode op) {
 	auto* inst = value.Resolve().TryInstruction();
@@ -938,13 +1120,21 @@ private:
 
 } // namespace
 
-bool LanesIgnoreGrouping(const BlockList& blocks) {
-	if (blocks.empty()) return true;
-	const Graph graph(blocks);
+bool LanesIgnoreGrouping(const BlockList& blocks, const Program* program) {
+	return WhyGroupingMatters(blocks, program).empty();
+}
+
+std::string WhyGroupingMatters(const BlockList& blocks, const Program* program) {
+	if (blocks.empty()) return {};
+	const auto  agreed = FindAgreedVotes(Graph(blocks, program));
+	const Graph graph(blocks, nullptr, agreed);
+	const auto  at = [](const Block& block, const char* why) {
+		return "guest code " + std::to_string(block.start_pc) + " to " + std::to_string(block.end_pc) + ": " + why;
+	};
 	for (uint32_t i = 0; i < blocks.size(); i++) {
 		const auto& terminator = blocks[i]->terminator;
 		if (terminator.kind == CFG::TerminatorKind::IndirectBranch) {
-			if (graph.Varies(blocks[i]->IndirectTarget())) return false;
+			if (graph.Varies(blocks[i]->IndirectTarget())) return at(*blocks[i], "lanes jump to different places");
 			continue;
 		}
 		if (terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
@@ -952,18 +1142,27 @@ bool LanesIgnoreGrouping(const BlockList& blocks) {
 			continue;
 		}
 		const auto vote = VoteOf(graph, *blocks[i]);
-		if (!vote || !GetsNothing(graph, i, *vote)) return false;
+		if (!vote) {
+			if (terminator.true_block != nullptr && terminator.false_block != nullptr &&
+			    std::ranges::all_of(blocks[i]->ImmPredecessors(), [&](const Block* from) {
+				    return Arrival(graph, *blocks[i], *from).IsHarmless();
+			    })) {
+				continue;
+			}
+			return at(*blocks[i], "a branch on values of single lanes, or on votes that matter for lanes without a say");
+		}
+		if (const auto* why = WhyNotNothing(graph, i, *vote); why != nullptr) return at(*blocks[i], why);
 	}
 	// A varying vote may only decide branches, whose code is checked above.
 	for (const auto* block: blocks) {
 		for (const auto& inst: *block) {
 			if (inst.GetOpcode() == ValueOpcode::ConditionRef && graph.Varies(inst.Arg(0)) &&
-			    !DecidesOnlyBranches(inst)) {
-				return false;
+			    !agreed.contains(&inst) && !DecidesOnlyBranches(inst)) {
+				return at(*block, "the result of a vote is a value");
 			}
 		}
 	}
-	return true;
+	return {};
 }
 
 bool LoadFollowsStore(const Program& program) {
@@ -1014,6 +1213,10 @@ bool LoadFollowsStore(const Program& program) {
 }
 
 bool LaneMovesStayInHalves(const Program& program) {
+	return WhyMovesLeaveHalves(program) == nullptr;
+}
+
+const char* WhyMovesLeaveHalves(const Program& program) {
 	std::unordered_set<const Inst*> own_words; // Selects of the word with the lane's own bit.
 	const auto is_word = [](Value value, ValueOpcode op, const Inst* of, uint32_t index) {
 		const auto* word = Producer(value, op);
@@ -1060,27 +1263,28 @@ bool LaneMovesStayInHalves(const Program& program) {
 		for (const auto& inst: *block) {
 			const auto op = inst.GetOpcode();
 			if (op == ValueOpcode::DppMoveU32 || op == ValueOpcode::DppUpdateU32) {
-				if (inst.Flags<DppMoveFlags>().row_mask != 0xfu) return false; // By the number of the row.
+				// By the number of the row.
+				if (inst.Flags<DppMoveFlags>().row_mask != 0xfu) return "a DPP move leaves out a row";
 			} else if (op == ValueOpcode::Ballot) {
-				if (!is_quad_mask(inst)) return false;
+				if (!is_quad_mask(inst)) return "a mask of lanes is used other than for whole quads";
 			} else if (op == ValueOpcode::LaneId) {
 				lanes.push_back(&inst);
 			} else if (BufferAccessOf(op) != BufferAccess::None && op != ValueOpcode::ReadConstBuffer) {
 				// ADD_TID_ENABLE takes the lane's number in the wave.
 				const auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
-				if (memory.kind == ResourceKind::IndirectBuffer) return false;
+				if (memory.kind == ResourceKind::IndirectBuffer) return "a buffer found at run time may add the lane";
 				const auto  adds_lane = [&](uint32_t resource) {
 					return (program.info.buffers.at(resource).packed_stride & (1u << 20u)) != 0u;
 				};
 				if (memory.kind == ResourceKind::Buffer &&
 				    (adds_lane(memory.resource) ||
 				     std::ranges::any_of(program.info.buffers.at(memory.resource).indirect_resources, adds_lane))) {
-					return false;
+					return "a buffer adds the lane to the address";
 				}
 			}
 		}
 	}
-	return std::ranges::all_of(lanes, [&](const Inst* lane) {
+	const bool lanes_fit = std::ranges::all_of(lanes, [&](const Inst* lane) {
 		return std::ranges::all_of(lane->Uses(), [&](const Use& use) {
 			const auto& user = *use.user;
 			if (user.GetOpcode() == ValueOpcode::BitwiseAnd32) return user.Arg(1).Resolve() == Value(31u);
@@ -1090,6 +1294,7 @@ bool LaneMovesStayInHalves(const Program& program) {
 			       });
 		});
 	});
+	return lanes_fit ? nullptr : "the number of the lane is used";
 }
 
 PieceLoops SplitPieceLoops(Program& program) {

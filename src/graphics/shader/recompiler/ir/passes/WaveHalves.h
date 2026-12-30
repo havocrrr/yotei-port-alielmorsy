@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/ir/Block.h"
 
 #include <cstdint>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -14,7 +15,10 @@ struct Program;
 // Expects a program without operations between lanes other than branch votes. A vote is fine if all
 // lanes agree on it, or if a lane that votes no gets nothing out of the code the vote runs: it writes
 // nothing there and arrives at the skip target with the values it would have had by skipping.
-bool LanesIgnoreGrouping(const BlockList& blocks);
+// With the program of the blocks, what scalar loads read counts as equal in all lanes that agree on a vote.
+bool LanesIgnoreGrouping(const BlockList& blocks, const Program* program = nullptr);
+// Which block of the guest's code they do not, and why. Empty if LanesIgnoreGrouping.
+std::string WhyGroupingMatters(const BlockList& blocks, const Program* program = nullptr);
 
 // Whether a load or atomic can see what a store before it left. A wave sees its own stores, other subgroups
 // need not. Images have memory of their own, apart from that of buffers, and are read through a sampled view.
@@ -26,6 +30,8 @@ bool LoadFollowsStore(const Program& program);
 // Whether all operations between lanes give the same if each half of a wave is a wave of its own, whose masks
 // have their bits in the low word: moves within 16 lanes (DPP), and masks of whole quads (S_WQM).
 bool LaneMovesStayInHalves(const Program& program);
+// Why they do not, or null if LaneMovesStayInHalves.
+const char* WhyMovesLeaveHalves(const Program& program);
 
 // Whether threads that part in a loop are sure to go on together after it: the device has
 // VK_KHR_shader_maximal_reconvergence. Set once, before the first shader is compiled.

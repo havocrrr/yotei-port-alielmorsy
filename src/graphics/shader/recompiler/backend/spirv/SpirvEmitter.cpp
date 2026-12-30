@@ -100,30 +100,34 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 	return result;
 }
 
-// Whether the halves of each wave can run as subgroups of their own with the same result: no lane may
+// What keeps the halves of each wave from running as subgroups of their own with the same result: no lane may
 // depend on one of the other half. LanesIgnoreGrouping judges the branches, as code behind a branch on EXEC
 // can restore EXEC or set scalar values for all lanes, and then a half without a live lane would miss it.
-bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
+std::string FindHalvesFault(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
 	if (!SplitsWaves() || program.stage != ShaderType::Compute || program.wave_size != 64u ||
 	    workgroup == nullptr || workgroup->host_subgroup_size != 32u ||
 	    program.dispatcher_fallback) {
-		return false;
+		return "it is not a compute shader with waves of 64 for threads of 32, or has no structured code";
 	}
 	const uint64_t x     = std::max(workgroup->threads_num[0], 1u);
 	const uint64_t y     = std::max(workgroup->threads_num[1], 1u);
 	const uint64_t z     = std::max(workgroup->threads_num[2], 1u);
 	const uint64_t total = x * y * z;
 	if (total < 64u || total > 1024u || x > 1024u || y > 1024u || z > 64u) {
-		return false;
+		return "the size of its groups";
 	}
 	const auto& info = program.info;
-	if (info.uses_lds || info.uses_gds || info.uses_swizzle || info.subgroup_arithmetic ||
-	    info.subgroup_barrier || info.compute_derivatives || info.ray_query || info.function_lds) {
-		return false;
+	const std::pair<bool, const char*> uses[] {
+	    {info.uses_lds, "LDS"},          {info.uses_gds, "GDS"},
+	    {info.uses_swizzle, "swizzle"},  {info.subgroup_arithmetic, "sums over a wave"},
+	    {info.subgroup_barrier, "a barrier in a wave"}, {info.compute_derivatives, "derivatives"},
+	    {info.ray_query, "ray queries"}, {info.function_lds, "LDS of its own"}};
+	for (const auto& [used, what]: uses) {
+		if (used) return std::string("it uses ") + what;
 	}
 	// Lanes that do not exist would count as active ones in a move.
 	const bool moves = info.subgroup_ballot || info.subgroup_shuffle || info.subgroup_local_invocation_id;
-	if (moves && total % 64u != 0u) return false;
+	if (moves && total % 64u != 0u) return "its last wave lacks lanes, and it moves values between them";
 	using Op = IR::ValueOpcode;
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
@@ -140,16 +144,25 @@ bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo*
 				case Op::BpermuteU32:
 				case Op::DataAppend:
 				case Op::DataConsume:
-				case Op::MeshAllocate: return false;
+				case Op::MeshAllocate:
+					return "guest code " + std::to_string(block->start_pc) + " to " + std::to_string(block->end_pc) +
+					       ": " + std::string(IR::ValueOpcodeName(inst.GetOpcode())) + " of the whole wave";
 				default: break;
 			}
 		}
 	}
-	return !IR::LoadFollowsStore(program) && (!moves || IR::LaneMovesStayInHalves(program)) &&
-	       IR::LanesIgnoreGrouping(program.blocks);
+	if (IR::LoadFollowsStore(program)) return "a load can see an earlier store";
+	if (moves) {
+		if (const auto* why = IR::WhyMovesLeaveHalves(program); why != nullptr) return why;
+	}
+	return IR::WhyGroupingMatters(program.blocks, &program);
 }
 
 } // namespace
+
+std::string WhyWholeWaves(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
+	return FindHalvesFault(program, workgroup);
+}
 
 bool SplitsWaves() {
 	const auto* value = std::getenv("KYTY_WAVE32_CS");
@@ -188,7 +201,14 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    PlacesMeshParticles(program.shader_hash) && workgroup != nullptr &&
 	    workgroup->threads_num[0] == 32u && workgroup->threads_num[1] <= 1u &&
 	    workgroup->threads_num[2] <= 1u;
-	const bool halves_alone = !low_half_only && RunsHalvesAlone(program, workgroup);
+	const auto whole_waves  = low_half_only ? std::string("the high half stays empty")
+	                                        : FindHalvesFault(program, workgroup);
+	const bool halves_alone = whole_waves.empty();
+	// The clouds march through a volume, one thread per host lane would take less.
+	if (!halves_alone && program.shader_hash == 0x2211c15da7130540ull) {
+		std::fprintf(stderr, "ShaderRecompiler: 0x%016" PRIx64 ": waves stay whole: %s\n", program.shader_hash,
+		             whole_waves.c_str());
+	}
 	state.lane_count =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
 	    !low_half_only && !halves_alone

@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -39,6 +40,9 @@ inline constexpr Profile DefaultProfile {};
 // Whether compute shaders with 64-lane waves may run each half as a subgroup of 32. KYTY_WAVE32_CS=0
 // keeps both halves in one thread; the shader store has a file for each setting.
 bool SplitsWaves();
+// What keeps the halves of a compute shader's waves from running as subgroups of their own, or nothing if they
+// do. Of a program that is ready to be emitted.
+std::string WhyWholeWaves(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup);
 // Whether f16 maths may run in f16. KYTY_NATIVE_F16=0 keeps it in f32, with its own store file too.
 bool AllowsNativeF16();
 

@@ -90,9 +90,11 @@ TEST_F(WaveHalves, WritesUnderExecAreLeftOut) {
 
 TEST_F(WaveHalves, RestoredExecNeedsTheWholeWave) {
 	Store(body, old, Value(true));
+	head.start_pc = 12u;
 	Vote(head, exec, body, after);
 	Jump(body, after);
 	EXPECT_FALSE(LanesIgnoreGrouping(blocks));
+	EXPECT_TRUE(WhyGroupingMatters(blocks).starts_with("guest code 12 to ")) << WhyGroupingMatters(blocks);
 }
 
 TEST_F(WaveHalves, WidenedExecNeedsTheWholeWave) {
@@ -166,6 +168,66 @@ TEST_F(WaveHalves, LoopKeepsMaskedValuesOnly) {
 		}
 		Store(exit, next, Value(true));
 		EXPECT_EQ(LanesIgnoreGrouping(list), masked);
+	}
+}
+
+// The step of the clouds' march: live lanes agree on a compare that the guest votes on, and the vote of the
+// other arm is a flag, as that arm leaves through the middle of this one.
+TEST_F(WaveHalves, AgreedVoteAndFlagMayStand) {
+	enum class Flaw { None, OwnCompare, NoLiveLane, StoreForAll, ScalarSet, FlagUsed };
+	const auto fits = [&](Flaw flaw) {
+		BlockList list;
+		auto &    start = Add(), &live = Add(), &other = Add(), &join = Add(), &work = Add(), &done = Add(),
+		     &end = Add();
+		list        = {&start, &live, &other, &join, &work, &done, &end};
+		const auto on     = LaneBool(start);
+		const auto before = LaneValue(start);
+		const auto same   = flaw == Flaw::OwnCompare ? LaneBool(start) : SharedBool(start);
+		if (flaw == Flaw::NoLiveLane) {
+			Jump(start, live);
+		} else {
+			Vote(start, on, live, end);
+		}
+		const auto votes = static_cast<uint64_t>(CFG::BranchCondition::VccNonZero);
+		const auto agree = Emit(live, Op::ConditionRef, {Emit(live, Op::LogicalAnd, {on, same})}, votes);
+		live.SetCondition(Emit(live, Op::LogicalNot, {agree}));
+		live.terminator = {
+		    .kind = CFG::TerminatorKind::ConditionalBranch, .true_block = &other, .false_block = &join};
+		live.AddBranch(&other);
+		live.AddBranch(&join);
+		const auto left  = Emit(other, Op::LogicalAnd, {on, LaneBool(other)});
+		const auto reset = Emit(other, Op::SelectU32, {on, Value(0u), before});
+		const auto go    = Emit(other, Op::ConditionRef, {left}, votes);
+		const auto stop  = Emit(other, Op::LogicalNot, {go});
+		Jump(other, join);
+		const auto phi = [](Block& block, Type type, std::initializer_list<std::pair<Block*, Value>> arms) {
+			auto& inst = Phi(block, arms);
+			inst.SetFlags(type);
+			return Value(&inst);
+		};
+		const auto flag  = phi(join, Type::U1, {{&live, Value(true)}, {&other, stop}});
+		const auto exec  = phi(join, Type::U1, {{&live, on}, {&other, left}});
+		const auto value = phi(join, Type::U32, {{&live, before}, {&other, reset}});
+		join.SetCondition(Emit(join, Op::LogicalOr, {agree, Emit(join, Op::LogicalNot, {flag})}));
+		join.terminator = {
+		    .kind = CFG::TerminatorKind::ConditionalBranch, .true_block = &work, .false_block = &done};
+		join.AddBranch(&work);
+		join.AddBranch(&done);
+		const auto fresh = Emit(work, Op::SelectU32, {exec, LaneValue(work), value});
+		Store(work, before, flaw == Flaw::StoreForAll ? Value(true) : exec);
+		Jump(work, done);
+		const auto last  = phi(done, Type::U32, {{&join, value}, {&work, fresh}});
+		const auto count = flaw == Flaw::ScalarSet
+		                       ? phi(done, Type::U32, {{&join, Value(1u)}, {&work, Value(2u)}})
+		                       : last;
+		if (flaw == Flaw::FlagUsed) Store(done, Emit(done, Op::SelectU32, {stop, last, before}), on);
+		Store(done, count, on);
+		Jump(done, end);
+		return LanesIgnoreGrouping(list);
+	};
+	EXPECT_TRUE(fits(Flaw::None));
+	for (const auto flaw: {Flaw::OwnCompare, Flaw::NoLiveLane, Flaw::StoreForAll, Flaw::ScalarSet, Flaw::FlagUsed}) {
+		EXPECT_FALSE(fits(flaw)) << static_cast<int>(flaw);
 	}
 }
 
