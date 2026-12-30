@@ -1044,7 +1044,10 @@ void CommandScheduler::SubmitRecorded() {
 	// KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is ahead of it; CountWork submits it
 	// once the GPU gets there. In a heavy place of Ghost of Yotei that left 55 of 370 per frame, but the
 	// waits for the results got longer and the frames no shorter, so it is off.
-	static const bool fewer = ReadSchedulerEnvFlag("KYTY_FEWER_HOT_SUBMITS");
+	static const bool fewer = [] {
+		const char* env = std::getenv("KYTY_FEWER_HOT_SUBMITS");
+		return env == nullptr || env[0] != '0';
+	}();
 	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork &&
 	    (!fewer || m_work_tick < 2 || IsFree(m_work_tick - 2))) {
 		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
