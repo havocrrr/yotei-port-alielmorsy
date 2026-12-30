@@ -1,0 +1,64 @@
+is_global = true
+build_property.EnableAotAnalyzer = true
+build_property.EnableSingleFileAnalyzer = true
+build_property.EnableTrimAnalyzer = true
+build_property.IncludeAllContentForSelfExtract = 
+build_property.AvaloniaNameGeneratorIsEnabled = true
+build_property.AvaloniaNameGeneratorBehavior = InitializeComponent
+build_property.AvaloniaNameGeneratorDefaultFieldModifier = internal
+build_property.AvaloniaNameGeneratorFilterByPath = *
+build_property.AvaloniaNameGeneratorFilterByNamespace = *
+build_property.AvaloniaNameGeneratorViewFileNamingStrategy = NamespaceAndClassName
+build_property.AvaloniaNameGeneratorAttachDevTools = true
+build_property.AvaloniaUseCompiledBindingsByDefault = true
+build_property.AvaloniaMainPackageVersion = 11.3.23
+build_property.AvaloniaPreviewerNetCoreToolPath = C:\Users\havoc\.nuget\packages\avalonia\11.3.23\buildTransitive\\..\tools\netstandard2.0\designer\Avalonia.Designer.HostApp.dll
+build_property.AvaloniaResourcePaths = C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Assets\Fonts\Body\zen-kaku-gothic-new-400.ttf,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Assets\Fonts\Body\zen-kaku-gothic-new-500.ttf,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Assets\Fonts\Body\zen-kaku-gothic-new-700.ttf,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Assets\Fonts\Display\dela-gothic-one-400.ttf,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\launcher.ico,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\launcher.ico,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\App.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\MainWindow.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\ControlsPage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\PicturePage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\PlayPage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\SavesPage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\SystemPage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\TrophiesPage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Pages\VersionsPage.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Theme\Controls.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Theme\Styles.axaml,C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\Theme\Tokens.axaml
+build_property.TargetFramework = net8.0-windows
+build_property.TargetPlatformMinVersion = 7.0
+build_property.UsingMicrosoftNETSdkWeb = 
+build_property.ProjectTypeGuids = 
+build_property.InvariantGlobalization = true
+build_property.PlatformNeutralAssembly = 
+build_property.EnforceExtendedAnalyzerRules = 
+build_property._SupportedPlatformList = Linux,macOS,Windows
+build_property.RootNamespace = Yotei
+build_property.ProjectDir = C:\Users\havoc\Downloads\YOEI PORT HAVOC\yotei_launcher\src\
+build_property.EnableComHosting = 
+build_property.EnableGeneratedComInterfaceComImportInterop = false
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/App.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/MainWindow.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/ControlsPage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/PicturePage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/PlayPage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/SavesPage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/SystemPage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/TrophiesPage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Pages/VersionsPage.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Theme/Controls.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Theme/Styles.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
+
+[C:/Users/havoc/Downloads/YOEI PORT HAVOC/yotei_launcher/src/Theme/Tokens.axaml]
+build_metadata.AdditionalFiles.SourceItemGroup = AvaloniaXaml
