@@ -594,6 +594,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
+	m_image_pages.Add(data.address, data.size); // Before anything reads its bytes.
 	// See SweepPiles.
 	if (const auto* first = m_image_page_table.Find(data.address >> ImagePageTable::kPageBits);
 	    first != nullptr && first->entries.size() > PileSize && m_pile_addresses.size() < 16 &&
@@ -627,6 +628,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 		entries.erase(entry);
 	});
+	m_image_pages.Remove(image.info.data.address, image.info.data.size);
 	if (image.kept) {
 		m_kept_textures.Free(image.lru_id);
 		m_kept_bytes -= KeptSize(image);
@@ -850,6 +852,8 @@ void TextureCache::TrackImage(ImageId id) {
 	}
 	image.track_addr     = image_begin;
 	image.track_addr_end = image_end;
+	// A store past the protection looks for watchers without a lock. If it saw none, its bytes are read below.
+	std::atomic_thread_fence(std::memory_order_seq_cst);
 	MarkDirtyIfEdgesModified(image);
 	image.head_hash = 0;
 	image.tail_hash = 0;
@@ -3106,6 +3110,9 @@ void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+	if (!MayConcern(address, size)) {
+		return false;
+	}
 	std::scoped_lock lock {m_lock};
 	bool             found = DropMetaFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
@@ -3204,7 +3211,14 @@ bool TextureCache::HasCleanTrackedImage(uint64_t address, uint64_t size) {
 	return found;
 }
 
+bool TextureCache::MayConcern(uint64_t address, uint64_t size) const noexcept {
+	return m_image_pages.Any(address, size) || MayOverlapMetaFills(address, size);
+}
+
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+	if (!MayConcern(address, size)) {
+		return;
+	}
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
