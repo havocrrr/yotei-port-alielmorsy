@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -62,7 +63,10 @@ void RenderContext::WarmUpShaders(std::stop_token stop) {
 // Temporary, for measuring: KYTY_DRAW_THREADS=<n>, 0 for none.
 static uint32_t DrawThreads() {
 	const char* env = std::getenv("KYTY_DRAW_THREADS");
-	return env != nullptr ? static_cast<uint32_t>(std::clamp(std::atoi(env), 0, 6)) : 3u;
+	if (env != nullptr) {
+		return static_cast<uint32_t>(std::clamp(std::atoi(env), 0, 6));
+	}
+	return std::clamp<uint32_t>(std::thread::hardware_concurrency() / 3u, 3u, 5u);
 }
 
 RenderContext::~RenderContext() {
