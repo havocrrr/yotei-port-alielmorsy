@@ -403,9 +403,13 @@ inline void NoteCopy(Slot& slot, const Handover& handed, uint32_t count,
 		if (At<uint32_t>(definition + 0xb8) == 0) return List1c;
 		if (At<uint32_t>(definition + 0x220) == 0) return List20;
 	}
+	static const bool allow_children = [] {
+		const char* v = std::getenv("KYTY_PARTICLE_CHILDREN");
+		return v != nullptr && v[0] == '1';
+	}();
 	if (lacks_box) return BoxCentre;
 	if (ledger.age >= Ledger::MaxAge) return Overdue;
-	if (HasChildren(emitter, definition)) return Children;
+	if (!allow_children && HasChildren(emitter, definition)) return Children;
 	return ReasonCount;
 }
 
