@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -76,16 +78,27 @@ private:
 		uint64_t queries;
 		uint64_t uncounted;
 	};
+	struct DeferredPair {
+		uint64_t address;
+		uint64_t tick;
+		uint64_t begin_query;
+		uint64_t end_query;
+		uint64_t uncounted_delta;
+	};
 
 	int32_t BeginQuery(vk::CommandBuffer command);
 	void    PublishDumps();
+	void    ReadRange(uint64_t first_query, uint64_t last_query);
+	void    HarvestFinished(bool wait_all);
 
-	CommandScheduler&        m_scheduler;
-	vk::Device               m_device;
-	vk::QueryPool            m_pool;
-	vk::QueryControlFlags    m_control;
-	std::vector<PendingDump> m_dumps;
-	std::vector<uint64_t>    m_results;
+	CommandScheduler&                      m_scheduler;
+	vk::Device                             m_device;
+	vk::QueryPool                          m_pool;
+	vk::QueryControlFlags                  m_control;
+	std::vector<PendingDump>               m_dumps;
+	std::deque<DeferredPair>               m_deferred;
+	std::unordered_map<uint64_t, uint64_t> m_last_samples;
+	std::vector<uint64_t>                  m_results;
 	uint32_t                 m_open      = 0;
 	uint64_t                 m_begun     = 0;
 	uint64_t                 m_read      = 0;
