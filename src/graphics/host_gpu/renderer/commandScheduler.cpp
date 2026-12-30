@@ -961,7 +961,7 @@ void CommandScheduler::CountWork() {
 	static const uint32_t WorkPerCheck = [] {
 		const char* env = std::getenv("KYTY_EARLY_SUBMIT_WORK");
 		if (env == nullptr || env[0] == '\0') {
-			return 64u;
+			return 256u;
 		}
 		return static_cast<uint32_t>(std::clamp(std::atoi(env), 1, 1024));
 	}();
