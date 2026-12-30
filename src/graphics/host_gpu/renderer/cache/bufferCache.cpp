@@ -2271,7 +2271,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 		GpuTimer::Describe(std::format(" up/{}={:x}", copies.size(), total_size));
 	}
-	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Upload)
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Upload, true)
 	                                  : command.Handle(PerfDiag::ComputeBarrier::Upload);
 	if (!g_one_barrier) [[unlikely]] {
 		const vk::MemoryBarrier before {

@@ -236,6 +236,7 @@ public:
 			FlushCompute(cause);
 		}
 		m_synced       = false;
+		m_all_synced   = false;
 		m_bda_followed = true;
 		m_touched      = true;
 		return m_buffer;
@@ -243,7 +244,8 @@ public:
 	// Handle for copies outside a pass, after one barrier that makes everything before it visible to
 	// everything after it, in place of that of the pending dispatches. The caller ends its copies with a
 	// barrier that makes them visible to everything too, so the next writer needs none.
-	[[nodiscard]] vk::CommandBuffer SyncAll(PerfDiag::ComputeBarrier cause) const;
+	[[nodiscard]] vk::CommandBuffer SyncAll(PerfDiag::ComputeBarrier cause,
+	                                        bool after_syncs_all = false) const;
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
 	// against earlier dispatches or bring their own.
 	[[nodiscard]] vk::CommandBuffer Native() const noexcept {
@@ -306,6 +308,8 @@ private:
 	mutable bool          m_compute_writes  = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
+	// True only immediately after a full eAllCommands->eAllCommands barrier with no intervening work.
+	mutable bool          m_all_synced      = false;
 	// Whether anything was recorded since the scheduler began the buffer.
 	mutable bool          m_touched         = false;
 	static constexpr uint64_t NoWindow      = UINT64_MAX;
