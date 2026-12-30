@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -232,6 +233,25 @@ public:
 				               manager->lock.unlock();
 			               });
 		}
+	}
+
+	// As ForEachUploadRange for a read, but passes over what lies in regions that another thread has
+	// locked, and calls busy(vaddr, size) for it. That stays dirty, and the caller must still upload it.
+	template <typename RangeFunc, typename BusyFunc>
+	void ForEachFreeUploadRange(uint64_t vaddr, uint64_t size, RangeFunc&& range_func, BusyFunc&& busy) {
+		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
+		uint64_t start = vaddr;
+		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			const auto address = std::exchange(start, start + bytes);
+			if (!manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
+				return;
+			}
+			if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+				return;
+			}
+			busy(address, bytes);
+		});
 	}
 
 private:

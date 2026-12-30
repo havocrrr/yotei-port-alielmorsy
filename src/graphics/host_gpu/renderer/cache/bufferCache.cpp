@@ -3126,7 +3126,11 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	uploads.clear();
 	uint64_t                    total_size = 0;
 	uint64_t                    joined     = 0;
-	const auto synchronize = [&](uint64_t begin, uint64_t end) {
+	// Another thread keeps a region locked for as long as a protection call takes. Such regions come last,
+	// when it is mostly done with them. The copies read none of the bytes before all pages are closed.
+	constexpr bool                             BusyLast = true;
+	std::vector<std::pair<uint64_t, uint64_t>> busy;
+	const auto synchronize = [&](uint64_t begin, uint64_t end, bool wait) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
@@ -3152,24 +3156,28 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						joined++;
 					}
 					// Reads follow every range's protection; a write in between re-queues its page.
-					m_memory_tracker.ForEachUploadRange(
-					    first, last - first, false,
-					    [&](uint64_t address, uint64_t bytes) noexcept {
-						    while (bytes != 0) { // In ascending order, as the buffers are.
-							    while (end_of(owner) <= address) ++owner;
-							    auto&      buffer = m_slot_buffers[owner->second];
-							    const auto part   = std::min(bytes, end_of(owner) - address);
-							    if (uploads.empty() || uploads.back().buffer != &buffer) {
-								    uploads.push_back({&buffer, 0});
-							    }
-							    copies.emplace_back(total_size, buffer.Offset(address), part);
-							    uploads.back().end = copies.size();
-							    total_size += part;
-							    address += part;
-							    bytes -= part;
-						    }
-					    },
-					    []() noexcept {});
+					const auto take = [&](uint64_t address, uint64_t bytes) noexcept {
+						while (bytes != 0) { // In ascending order, as the buffers are.
+							while (end_of(owner) <= address) ++owner;
+							auto&      buffer = m_slot_buffers[owner->second];
+							const auto part   = std::min(bytes, end_of(owner) - address);
+							if (uploads.empty() || uploads.back().buffer != &buffer) {
+								uploads.push_back({&buffer, 0});
+							}
+							copies.emplace_back(total_size, buffer.Offset(address), part);
+							uploads.back().end = copies.size();
+							total_size += part;
+							address += part;
+							bytes -= part;
+						}
+					};
+					if (wait) {
+						m_memory_tracker.ForEachUploadRange(first, last - first, false, take, []() noexcept {});
+					} else {
+						m_memory_tracker.ForEachFreeUploadRange(
+						    first, last - first, take,
+						    [&](uint64_t address, uint64_t bytes) { busy.emplace_back(address, bytes); });
+					}
 				}
 			}
 		});
@@ -3186,12 +3194,15 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	uint64_t end   = 0;
 	queued.ForEach([&](uint64_t first, uint64_t last) {
 		if (end == 0 || first - end > MaxGap) {
-			if (end != 0) synchronize(begin, end);
+			if (end != 0) synchronize(begin, end, !BusyLast);
 			begin = first;
 		}
 		end = last;
 	});
-	if (end != 0) synchronize(begin, end);
+	if (end != 0) synchronize(begin, end, !BusyLast);
+	for (const auto& [address, bytes]: busy) {
+		synchronize(address, address + bytes, true);
+	}
 	if (track_seq) [[unlikely]] {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}
