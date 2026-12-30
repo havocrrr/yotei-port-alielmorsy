@@ -202,6 +202,7 @@ endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
+option(KYTY_NATIVE_ARCH "Tune the build for this machine's CPU (-march=native); the result may not run on other CPUs (clang-cl only)" OFF)
 option(KYTY_ENABLE_LTO "Optimize the emulator across source files (ThinLTO, clang-cl only)" OFF)
 option(KYTY_PGO_GENERATE "Build an emulator that writes its profile to _Profile, every 30 s and at the end (clang-cl only)" OFF)
 set(KYTY_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/yotei_launcher/src/launcher.ico" CACHE FILEPATH "Icon of kyty_emulator.exe and the launcher, a .ico or a square .png; empty for none (Windows only)")
