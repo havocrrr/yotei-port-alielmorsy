@@ -72,6 +72,9 @@ ShaderBuild g_shader_build {
         }, // Walks to the root of a broken tree never ended.
         [](const ShaderModule& module) { return module.info.shader_hash == 0xcbe672c242463bc8ull; },
         // The same in this shader, for stores that already have the line above without it.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::Frontend::ListedNodesPc(module.info.shader_hash) != UINT32_MAX;
+        }, // RTX 50 cards rotated nodes that are not in the list.
     }};
 
 namespace {

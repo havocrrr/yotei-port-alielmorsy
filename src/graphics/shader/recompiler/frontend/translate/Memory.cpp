@@ -779,6 +779,10 @@ void Translator::DS_BVH_STACK(const Decoder::Instruction& inst) {
 }
 
 void Translator::DS_READ(const Decoder::Instruction& inst) {
+	if (inst.pc == ListedNodesPc(program.shader_hash)) [[unlikely]] {
+		// EXEC is full here.
+		ir.SetVectorReg(static_cast<IR::VectorReg>(68), IR::U32(IR::Value(UnlistedNode)));
+	}
 	const auto memory  = MemoryInfoFromDecoded(inst);
 	const auto address = DsAddress(inst, ReadU32(MemorySourceAt(inst, 0)));
 	if (memory.data_bits == 32u) {
