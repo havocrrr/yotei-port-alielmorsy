@@ -330,4 +330,22 @@ void ForwardActiveValues(Program& program) {
 	Pass(program).Run();
 }
 
+uint32_t DropOverwrittenHalves(Program& program) {
+	const auto writes = [](const Inst* inst, uint32_t offset) {
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::BitFieldInsert &&
+		       inst->Arg(2).Resolve() == Value(offset) && inst->Arg(3).Resolve() == Value(16u);
+	};
+	uint32_t dropped = 0;
+	for (auto* block: program.blocks) {
+		for (auto& high: *block) {
+			if (!writes(&high, 16u)) continue;
+			const auto* low = high.Arg(0).Resolve().TryInstruction();
+			if (!writes(low, 0u)) continue;
+			high.SetArg(0, low->Arg(1)); // Its upper half is overwritten, too.
+			dropped++;
+		}
+	}
+	return dropped;
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

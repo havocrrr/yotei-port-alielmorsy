@@ -1,8 +1,12 @@
 #include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+
 #include <gtest/gtest.h>
+#include <array>
 #include <initializer_list>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -163,6 +167,120 @@ TEST_F(WaveHalves, LoopKeepsMaskedValuesOnly) {
 		Store(exit, next, Value(true));
 		EXPECT_EQ(LanesIgnoreGrouping(list), masked);
 	}
+}
+
+enum class Flaw { None, WayPast, NoMergeBlock, MergeBlockLater, LoopBeside, DivisionBeside };
+
+// Rounds that add the piece's square to the lanes with the piece of the first lane left, and one flaw.
+std::string SplitResult(Flaw flaw) {
+	Program program;
+	const auto add = [&]() -> Block& {
+		return *program.blocks.emplace_back(
+		    program.block_storage.emplace_back(std::make_unique<Block>()).get());
+	};
+	auto &entry = add(), &header = add(), &head = add(), &branch = add(), &work = add(), &skip = add(),
+	     &latch = add(), &after = add(), &last = add();
+	program.stage     = Libs::Graphics::ShaderType::Compute;
+	program.wave_size = 64u;
+	const auto emit = [](Block& block, Op op, std::initializer_list<Value> args, uint64_t flags = 0) {
+		return Value(&block.AppendNewInst(op, args, flags));
+	};
+	const auto jump = [](Block& from, Block& to) {
+		from.terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = &to};
+		from.AddBranch(&to);
+	};
+	const auto vote = [&](Block& block, Value predicate, CFG::BranchCondition kind, Block& yes, Block& no) {
+		block.SetCondition(emit(block, Op::ConditionRef, {predicate}, static_cast<uint64_t>(kind)));
+		block.terminator = {
+		    .kind = CFG::TerminatorKind::ConditionalBranch, .true_block = &yes, .false_block = &no};
+		block.AddBranch(&yes);
+		block.AddBranch(&no);
+	};
+	const auto phi = [](Block& block, Type type) -> Inst& {
+		auto& result = block.AppendNewInst(Op::Phi);
+		result.SetFlags(type);
+		return result;
+	};
+	const auto lane  = emit(entry, Op::LaneId, {});
+	const auto piece = emit(entry, Op::BitwiseAnd32, {lane, Value(7u)});
+	const auto exec  = emit(entry, Op::ULessThan32, {lane, Value(40u)});
+	const auto all   = emit(entry, Op::Ballot, {exec});
+	const std::array start {emit(entry, Op::CompositeExtractU32x4, {all, Value(0u)}),
+	                        emit(entry, Op::CompositeExtractU32x4, {all, Value(1u)})};
+	jump(entry, header);
+
+	auto &low = phi(header, Type::U32), &high = phi(header, Type::U32), &sum = phi(header, Type::U32);
+	jump(header, head);
+	header.terminator.loop_header    = flaw != Flaw::NoMergeBlock;
+	header.terminator.continue_block = &latch;
+	header.terminator.merge_block    = flaw == Flaw::MergeBlockLater ? &last : &after;
+
+	const auto above = emit(head, Op::BitwiseOr32, {emit(head, Op::FindILsb32, {Value(&high)}), Value(32u)});
+	const auto first = emit(head, Op::UMin32, {emit(head, Op::FindILsb32, {Value(&low)}), above});
+	const auto key =
+	    emit(head, Op::ReadLane, {piece, emit(head, Op::BitwiseAnd32, {first, Value(63u)})});
+	const auto served = emit(head, Op::LogicalAnd, {exec, emit(head, Op::IEqual32, {key, piece})});
+	const auto mask   = emit(head, Op::Ballot, {served});
+	if (flaw == Flaw::WayPast) {
+		vote(head, emit(head, Op::INotEqual32, {key, Value(0u)}), CFG::BranchCondition::SccNonZero, branch,
+		     skip);
+	} else if (flaw == Flaw::LoopBeside) {
+		auto& counts = add(); // To the key, which may be anything in a thread without a lane.
+		jump(head, counts);
+		auto&      count = phi(counts, Type::U32);
+		const auto one   = emit(counts, Op::IAdd32, {Value(&count), Value(1u)});
+		count.AddPhiOperand(&head, Value(0u));
+		count.AddPhiOperand(&counts, one);
+		vote(counts, emit(counts, Op::ULessThan32, {one, key}), CFG::BranchCondition::SccNonZero, counts,
+		     branch);
+		counts.terminator.loop_header    = true;
+		counts.terminator.continue_block = &counts;
+		counts.terminator.merge_block    = &branch;
+	} else {
+		jump(head, branch);
+	}
+	const auto square = emit(flaw == Flaw::DivisionBeside ? branch : work,
+	                         flaw == Flaw::DivisionBeside ? Op::UDiv32 : Op::IMul32, {key, key});
+	vote(branch, served, CFG::BranchCondition::ExecNonZero, work, skip);
+	const auto added = emit(work, Op::SelectU32,
+	                        {served, emit(work, Op::IAdd32, {Value(&sum), square}), Value(&sum)});
+	jump(work, skip);
+
+	auto& merged = phi(skip, Type::U32);
+	merged.AddPhiOperand(&branch, Value(&sum));
+	merged.AddPhiOperand(&work, added);
+	if (flaw == Flaw::WayPast) merged.AddPhiOperand(&head, Value(99u));
+	std::array<Value, 2> next;
+	for (uint32_t half = 0; half < 2u; half++) {
+		const auto word = emit(skip, Op::CompositeExtractU32x4, {mask, Value(half)});
+		next[half]      = emit(skip, Op::BitwiseAnd32,
+		                       {Value(half == 0u ? &low : &high), emit(skip, Op::BitwiseNot32, {word})});
+	}
+	const auto more =
+	    emit(skip, Op::INotEqual32, {emit(skip, Op::BitwiseOr32, {next[0], next[1]}), Value(0u)});
+	jump(skip, latch);
+	vote(latch, more, CFG::BranchCondition::SccNonZero, header, after);
+	low.AddPhiOperand(&entry, start[0]);
+	low.AddPhiOperand(&latch, next[0]);
+	high.AddPhiOperand(&entry, start[1]);
+	high.AddPhiOperand(&latch, next[1]);
+	sum.AddPhiOperand(&entry, Value(0u));
+	sum.AddPhiOperand(&latch, Value(&merged));
+	jump(after, last);
+	last.AppendNewInst(Op::StoreAddressU32, {Value(0u), Value(0u), Value(0u), Value(&merged), exec});
+
+	const auto result = SplitPieceLoops(program);
+	EXPECT_EQ(result.split + result.refused.size(), 1u);
+	return result.refused.empty() ? "split" : result.refused.front();
+}
+
+TEST(PieceLoops, RefusesWhatThreadsMayNotDoAlone) {
+	EXPECT_EQ(SplitResult(Flaw::None), "split");
+	EXPECT_EQ(SplitResult(Flaw::WayPast), "a way past the branch around the work");
+	EXPECT_EQ(SplitResult(Flaw::NoMergeBlock), "the loop has no merge block at its end");
+	EXPECT_EQ(SplitResult(Flaw::MergeBlockLater), "the loop has no merge block at its end");
+	EXPECT_EQ(SplitResult(Flaw::LoopBeside), "a loop beside the work");
+	EXPECT_EQ(SplitResult(Flaw::DivisionBeside), "a division beside the work");
 }
 
 } // namespace

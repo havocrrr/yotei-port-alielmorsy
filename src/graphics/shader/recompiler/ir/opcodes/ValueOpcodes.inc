@@ -380,3 +380,7 @@ VALUE_OPCODE(SelectU32, U32, U1, U32, U32)
 VALUE_OPCODE(RayQueryCandidateIndex, U32, U1)
 VALUE_OPCODE(RayQueryLeft, U32)
 VALUE_OPCODE(RayQueryLeftSlot, U32, U1, U32)
+// In loops split by SplitPieceLoops. The first operand in the thread's first lane that has the second
+// one set, or in its last lane, and whether the operand is set in a lane of the thread.
+VALUE_OPCODE(ThreadPiece, U32, U32, U1)
+VALUE_OPCODE(ThreadVote, U1, U1)

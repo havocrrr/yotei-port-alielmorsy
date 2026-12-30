@@ -1064,6 +1064,15 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.compute_derivatives && state.program.stage == ShaderType::Compute) {
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDerivativeGroupQuadsKHR);
 	}
+	// Threads leave the loops of SplitPieceLoops one by one.
+	if (std::ranges::any_of(state.program.blocks, [](const IR::Block* block) {
+		    return std::ranges::any_of(*block, [](const IR::Inst& inst) {
+			    return inst.GetOpcode() == IR::ValueOpcode::ThreadVote;
+		    });
+	    })) {
+		state.builder.RequireExtension("SPV_KHR_maximal_reconvergence");
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeMaximallyReconvergesKHR);
+	}
 	state.builder.AddName(state.main_func, "main");
 	if (state.program.info.function_lds) {
 		state.builder.AddName(state.lds_variable, "lds_dwords");

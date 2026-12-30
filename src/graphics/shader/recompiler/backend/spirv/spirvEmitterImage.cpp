@@ -708,7 +708,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
 	const auto key = either ? 0u : ctx.Def(handle->Arg(0));
-	const bool key_non_uniform = !either && !IsProvablyUniformDescriptorKey(ctx, handle->Arg(0));
+	const bool key_non_uniform = !either && IsNonUniformDescriptorKey(ctx, handle->Arg(0));
 	if (state.flattened_srt_variable == 0 ||
 	    image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
@@ -875,7 +875,7 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			const auto* handle = inst.Arg(1).ResolveInstruction();
 			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)
 				ctx.Fail(inst, "has invalid finite sampler key provenance");
-			sampler_non_uniform = !IsProvablyUniformDescriptorKey(ctx, handle->Arg(0));
+			sampler_non_uniform = IsNonUniformDescriptorKey(ctx, handle->Arg(0));
 			auto selected = ctx.Def(handle->Arg(0));
 			if (samplers[index].indirect_root != IR::SamplerResource::NoIndirectSampler)
 				selected = EmitIndirectResourceIndex(state, selected,

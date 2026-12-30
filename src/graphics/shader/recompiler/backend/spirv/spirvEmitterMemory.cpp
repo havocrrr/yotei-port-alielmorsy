@@ -411,7 +411,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	const auto& buffer = state.program.info.buffers[root_resource];
 	const auto& handle = *inst.Arg(0).ResolveInstruction();
 	const auto selected = ctx.Arg(handle, 0);
-	const bool key_non_uniform = !IsProvablyUniformDescriptorKey(ctx, handle.Arg(0));
+	const bool key_non_uniform = IsNonUniformDescriptorKey(ctx, handle.Arg(0));
 	const auto representative = SharedIndirectBufferResource(state, root_resource);
 	const auto shared = representative != UINT32_MAX;
 	const auto empty_root = shared && buffer.packed_stride == 0u;
@@ -2943,7 +2943,8 @@ void FindMeshWalks(ValueEmitContext& ctx) {
 	using Op            = IR::ValueOpcode;
 	auto&       state   = ctx.state;
 	const auto& program = state.program;
-	if (!PlacesMeshParticles(program.shader_hash)) return;
+	const auto walk_count = MeshWalkCount(program.shader_hash);
+	if (walk_count == 0u) return;
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, state.input_info);
 	if (workgroup == nullptr || program.dispatcher_fallback ||
 	    InputVariableForKind(state, IR::StageInputKind::LocalInvocationIndex) == 0u) {
@@ -3046,7 +3047,7 @@ void FindMeshWalks(ValueEmitContext& ctx) {
 		       walk.preheader->terminator.loop_header ||
 		       walk.preheader->terminator.kind != CFG::TerminatorKind::Branch;
 	});
-	// All four walks or none: a shader with another shape stays exactly as it was.
+	// All walks or none: a shader with another shape stays exactly as it was.
 	const auto place = [&](const IR::Block* block) {
 		return std::ranges::find(program.blocks, block) - program.blocks.begin();
 	};
@@ -3057,7 +3058,19 @@ void FindMeshWalks(ValueEmitContext& ctx) {
 			return inst == nullptr || place(inst->Parent()) <= end;
 		});
 	};
-	if (state.mesh_walks.size() != 4u || !std::ranges::all_of(state.mesh_walks, known_before_loop)) {
+	// Only some threads may come to a place in a loop that SplitPieceLoops has split, but all of the
+	// group have to come to the barriers around a table.
+	const auto in_split_loop = [&](const MeshWalk& walk) {
+		return std::ranges::any_of(state.thread_values, [&](const IR::Inst* value) {
+			if (value->GetOpcode() != Op::ThreadPiece) return false;
+			const auto* header = instruction(value->Arg(1))->Parent();
+			return place(walk.preheader) >= place(header) &&
+			       place(walk.preheader) < place(header->terminator.merge_block);
+		});
+	};
+	if (state.mesh_walks.size() != walk_count ||
+	    !std::ranges::all_of(state.mesh_walks, known_before_loop) ||
+	    std::ranges::any_of(state.mesh_walks, in_split_loop)) {
 		state.mesh_walks.clear();
 		return;
 	}

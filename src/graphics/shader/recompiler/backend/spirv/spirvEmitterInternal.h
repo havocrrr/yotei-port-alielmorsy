@@ -22,6 +22,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -180,6 +181,8 @@ struct EmitterState {
 	uint32_t                                         mesh_walk_table         = 0;
 	uint32_t                                         mesh_walk_capacity      = 0; // Triangles.
 	uint32_t                                         mesh_walk_lanes         = 0; // Invocations per group.
+	// What follows from a ThreadPiece: equal in the lanes of a thread, not in the threads of a wave.
+	std::unordered_set<const IR::Inst*>              thread_values;
 	std::vector<PageBase>                            page_bases;
 	std::unordered_map<const IR::Inst*, uint32_t>    page_base_of_load;
 	// Bases by the instruction whose emission they come before (first) or after (second).
@@ -450,7 +453,10 @@ uint32_t ImageViewSizeType(EmitterState& state, ImageDimension dimension);
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                                 uint32_t array_index = 0);
 
+// Equal in all lanes, but with a ThreadPiece only in those of one thread.
 bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int depth = 0);
+// Whether threads may select different descriptors with the key.
+bool IsNonUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value);
 
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                              uint32_t array_index = 0, bool non_uniform = true);

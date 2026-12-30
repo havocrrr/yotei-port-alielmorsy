@@ -953,6 +953,18 @@ uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 }
 
+uint32_t EmitThreadPiece(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (ctx.other_half == nullptr) return ctx.Arg(inst, 0);
+	return Select(ctx.state, TypeId(ctx.state, inst.GetType()), ctx.HalfArg(inst, 1, 0),
+	              ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
+}
+
+uint32_t EmitThreadVote(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (ctx.other_half == nullptr) return ctx.Arg(inst, 0);
+	return Binary(ctx.state, spv::OpLogicalOr, TypeBool(ctx.state), ctx.HalfArg(inst, 0, 0),
+	              ctx.HalfArg(inst, 0, 1));
+}
+
 uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.Flags<Op>();
