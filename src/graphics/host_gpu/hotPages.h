@@ -15,9 +15,12 @@ namespace Libs::Graphics {
 // The rule follows EagerReadbackPages by Jetsku, KytyPS5 a66ef633 and a3458ee7 (GPL-2.0).
 class HotPages final {
 public:
-	static constexpr size_t   MaxPages       = 2048;
-	static constexpr uint64_t IdleFrames     = 256; // Copied pages do not fault, so reads go unseen.
-	static constexpr uint32_t CopiesPerFrame = 4;
+	static constexpr size_t   MaxPages        = 4096;
+	static constexpr uint64_t IdleFrames      = 256; // Copied pages do not fault, so reads go unseen.
+	static constexpr uint32_t CopiesPerFrame  = 4;
+	// Pages of tables stay longer: without their copies ahead a shader's dispatches are prepared one by one.
+	static constexpr uint64_t TableIdleFrames = 4096;
+	static constexpr uint64_t MaxTablePages   = 256; // More in one write is not only the table.
 
 	// A host thread waits for the page. It is hot from the second frame this happens in.
 	void NoteWait(uint64_t page, uint64_t frame) {
@@ -50,20 +53,57 @@ public:
 		m_pages[at].last_wait = frame;
 	}
 
+	// The GPU thread had to read [begin, end) for a shader's tables. begin is that of a page.
+	void NoteTable(uint64_t begin, uint64_t end, uint64_t frame) {
+		for (auto page = begin; page < end; page += TRACKER_PAGE_SIZE) {
+			NoteWait(page, frame);
+			m_pages[LowerBound(m_addresses, page)].table = true;
+		}
+	}
+
 	// Commands recorded for `tick` write the range.
 	void NoteWrite(uint64_t address, uint64_t size, uint64_t tick) {
-		for (auto at = LowerBound(m_addresses, address & ~(TRACKER_PAGE_SIZE - 1));
-		     at < m_addresses.size() && m_addresses[at] < address + size; ++at) {
+		const auto mark = [&](size_t at) {
 			auto& page = m_pages[at];
-			if (!page.hot) {
-				continue;
-			}
-			page.tick = tick;
+			page.tick  = tick;
 			if (!page.written) {
 				page.written     = true;
 				const auto place = LowerBound(m_written, m_addresses[at]);
 				m_written.insert(m_written.begin() + static_cast<ptrdiff_t>(place), m_addresses[at]);
 			}
+		};
+		const auto begin = address & ~(TRACKER_PAGE_SIZE - 1);
+		uint64_t   hot   = 0;
+		uint64_t   wait  = 0;
+		bool       table = false;
+		for (auto at = LowerBound(m_addresses, begin);
+		     at < m_addresses.size() && m_addresses[at] < address + size; ++at) {
+			const auto& page = m_pages[at];
+			if (!page.hot) {
+				continue;
+			}
+			hot++;
+			if (page.table) {
+				table = true;
+				wait  = page.last_wait;
+			}
+			mark(at);
+		}
+		const auto pages = (address + size - begin + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE;
+		if (!table || hot == pages || pages > MaxTablePages) [[likely]] {
+			return;
+		}
+		// The table has grown. Its new pages are read like the others.
+		for (auto address_of = begin; address_of < address + size; address_of += TRACKER_PAGE_SIZE) {
+			auto at = LowerBound(m_addresses, address_of);
+			if (at < m_addresses.size() && m_addresses[at] == address_of && m_pages[at].hot) {
+				continue;
+			}
+			NoteWait(address_of, wait);
+			at                = LowerBound(m_addresses, address_of);
+			m_pages[at].hot   = true;
+			m_pages[at].table = true;
+			mark(at);
 		}
 	}
 
@@ -102,7 +142,7 @@ public:
 	void Forget(uint64_t frame) {
 		size_t kept = 0;
 		for (size_t at = 0; at < m_pages.size(); ++at) {
-			if (frame - m_pages[at].last_wait > IdleFrames) {
+			if (frame - m_pages[at].last_wait > (m_pages[at].table ? TableIdleFrames : IdleFrames)) {
 				std::erase(m_written, m_addresses[at]);
 				continue;
 			}
@@ -121,6 +161,7 @@ private:
 		uint32_t copies     = 0; // In copy_frame.
 		bool     hot        = false;
 		bool     written    = false; // Listed in m_written.
+		bool     table      = false; // See NoteTable.
 	};
 
 	// The index of the first address at or after the given one.

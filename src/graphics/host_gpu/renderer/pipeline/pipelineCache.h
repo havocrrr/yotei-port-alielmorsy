@@ -527,7 +527,8 @@ private:
 			size_t                                       modules = 0; // As many as there were.
 			size_t                                       module  = 0;
 		};
-		static constexpr size_t                      MaxServed = 8;
+		// Some shaders take turns between dozens of variants, and a search is dear.
+		static constexpr size_t                      MaxServed = 128;
 		std::vector<Served>                          served;
 		size_t                                       next_served = 0;
 		std::vector<uint32_t>                        serving_inputs; // Scratch.

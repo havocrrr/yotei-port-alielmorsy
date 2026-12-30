@@ -1533,6 +1533,12 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 		}
 		if (wait != nullptr && CopyHotPagesEnabled()) {
 			m_hot_pages.NoteWait(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), m_gc_tick);
+		} else if (CopyHotPagesEnabled()) {
+			m_gpu_modified_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
+				if (first <= vaddr && vaddr < last) {
+					m_hot_pages.NoteTable(Common::AlignDown(first, TRACKER_PAGE_SIZE), last, m_gc_tick);
+				}
+			});
 		}
 		const bool recording = tick == m_scheduler.CurrentTick();
 		const bool pending   = tick != 0 && !m_scheduler.IsFinished(tick);

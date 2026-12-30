@@ -309,6 +309,36 @@ void TestHotPages() {
             copy(62, 6) == 1 && copied[0] == std::pair {page * 4, uint64_t {61}} && !hot.AnyWritten(),
         "an unfinished page held up a finished one or was forgotten");
 
+  // The pages of a table are hot together and stay longer. A write past its end takes the new pages along.
+  {
+    Libs::Graphics::HotPages tables;
+    std::vector<uint64_t> found;
+    const auto write = [&](uint64_t address, uint64_t size, uint64_t tick) {
+      found.clear();
+      tables.NoteWrite(address, size, tick);
+      tables.ForEachSubmitted(tick + 1, tick, [&](uint64_t page_address, uint64_t) {
+        found.push_back(page_address);
+        return true;
+      });
+    };
+    tables.NoteWait(page * 40, 1);
+    tables.NoteWait(page * 40, 2);
+    for (uint64_t frame = 1; frame <= 2; ++frame) tables.NoteTable(page * 10, page * 11 + 8, frame);
+    write(page * 10, page * 2, 1);
+    Check(found == std::vector<uint64_t>{page * 10, page * 11}, "a table was not copied whole");
+    write(page * 10, page * 3 + 4, 2);
+    Check(found == std::vector<uint64_t>{page * 10, page * 11, page * 12, page * 13},
+          "the new pages of a table were not copied with their first write");
+    write(page * 40, page * 2, 3);
+    Check(found == std::vector<uint64_t>{page * 40}, "a page that is no table grew");
+    write(page * 10, page * (Libs::Graphics::HotPages::MaxTablePages + 1), 4);
+    Check(tables.Size() == 5, "a write far larger than the table was taken for one");
+    tables.Forget(3 + Libs::Graphics::HotPages::IdleFrames);
+    Check(tables.Size() == 4, "a table was forgotten as early as other pages");
+    tables.Forget(3 + Libs::Graphics::HotPages::TableIdleFrames);
+    Check(tables.Size() == 0, "an idle table stayed hot");
+  }
+
   // Pages found in any order are copied in address order, also after a stop and after some left.
   constexpr uint64_t count = Libs::Graphics::HotPages::MaxPages;
   constexpr uint64_t step = 613; // Has no common factor with count, so every page comes up once.
