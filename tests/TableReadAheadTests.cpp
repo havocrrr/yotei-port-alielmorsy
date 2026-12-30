@@ -93,6 +93,11 @@ struct Guest {
 	}
 	static bool     Holds(uint64_t address, uint32_t stamp) { return StampOf(address) == stamp; }
 	static uint32_t Mappings() { return mappings; }
+	// Of the changes since only the one at remapped is known where, if it is not 0.
+	static inline uint64_t remapped = 0;
+	static bool KeepsMapping(uint32_t since, uint64_t address, uint64_t size) {
+		return since == mappings || (remapped != 0 && (remapped < address || remapped >= address + size));
+	}
 	static Words Compare(uint64_t address, std::span<const uint32_t> expected) {
 		++compared;
 		if (gpu_written >= address && gpu_written < address + expected.size_bytes()) {
@@ -120,11 +125,12 @@ struct Guest {
 };
 
 constexpr TableReadAhead::Memory TestMemory {.read = Guest::Read, .compare = Guest::Compare};
-constexpr TableReadAhead::Memory StampedMemory {.read     = Guest::Read,
-                                                .compare  = Guest::Compare,
-                                                .stamp    = Guest::Stamp,
-                                                .holds    = Guest::Holds,
-                                                .mappings = Guest::Mappings};
+constexpr TableReadAhead::Memory StampedMemory {.read          = Guest::Read,
+                                                .compare       = Guest::Compare,
+                                                .stamp         = Guest::Stamp,
+                                                .holds         = Guest::Holds,
+                                                .mappings      = Guest::Mappings,
+                                                .keeps_mapping = Guest::KeepsMapping};
 
 // A program whose buffer descriptor lies where user data dwords first and first + 1 point.
 // loose: it also reads the word after the descriptor, for the shader alone.
@@ -887,9 +893,21 @@ void TestTakenAhead() {
 				read.open_words[2] = word;
 				++Guest::mappings;
 				Check(!ahead.Holds(read), "a mapping changed since and nothing noticed");
+				Guest::remapped = Table(20) + 8u;
+				Check(!ahead.Holds(read), "words whose own mapping changed still held");
+				Guest::remapped = Table(50);
+				Check(ahead.Holds(read), "a change of another mapping outdated words that are the same");
+				Guest::remapped = 0;
 				--Guest::mappings;
 			} else if (Guest::Stamp(Table(i)) != 0) {
 				Check(!read.held.empty(), "a page with a stamp was not kept");
+				++Guest::mappings;
+				Guest::remapped = Table(i) + 8u;
+				Check(!ahead.Holds(read), "a stamp was trusted though its page is mapped anew");
+				Guest::remapped = Table(i == 50u ? 51u : 50u);
+				Check(ahead.Holds(read), "a change of another mapping outdated a stamp");
+				Guest::remapped = 0;
+				--Guest::mappings;
 				auto& stamp = Guest::StampOf(Table(i));
 				stamp += 2u;
 				Check(!ahead.Holds(read), "a page written since was not noticed");

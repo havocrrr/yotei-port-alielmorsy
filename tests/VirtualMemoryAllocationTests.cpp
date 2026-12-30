@@ -2318,6 +2318,53 @@ void TestPagesMappedOnce() {
 	CheckOk(test, KernelMunmap(alias, SceKernelPageSize), "KernelMunmap(alias begin)");
 	CheckOk(test, KernelMunmap(alias + SceKernelPageSize * 2, SceKernelPageSize), "KernelMunmap(alias end)");
 	Check(test, once(base) == 7u, "a page is still known as mapped twice");
+
+	// Which ranges the changes since an epoch leave alone.
+	const auto page   = [&](uint32_t i) { return base + i * SceKernelPageSize; };
+	const auto keeps  = [&](uint32_t since, uint32_t i) { return KeepsMapping(since, page(i), SceKernelPageSize); };
+	int64_t    other_addr = 0;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(SceKernelDirectMemoryStart, KernelGetDirectMemorySize(), SceKernelPageSize,
+	                                   SceKernelPageSize, SceKernelMtypeC, &other_addr),
+	        "KernelAllocateDirectMemory(other)");
+	const auto map_at = [&](void* at, int64_t phys, int flags) {
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&at, SceKernelPageSize, SceKernelProtCpuRw, flags, phys, SceKernelPageSize,
+		                                   "ranges"),
+		        "KernelMapNamedDirectMemory(ranges)");
+		return at;
+	};
+	epoch = MappingEpoch();
+	Check(test, keeps(epoch, 0) && keeps(epoch, 2), "nothing changed, but a range did");
+	auto* const elsewhere = map_at(nullptr, other_addr, 0);
+	Check(test, MappingEpoch() != epoch && keeps(epoch, 0) && keeps(epoch, 1) && keeps(epoch, 2),
+	      "a mapping elsewhere changed a range");
+	Check(test, !KeepsMapping(epoch, reinterpret_cast<uint64_t>(elsewhere), 4u), "a new mapping counts as unchanged");
+	CheckOk(test, KernelMunmap(page(1), SceKernelPageSize), "KernelMunmap(ranges)");
+	Check(test, keeps(epoch, 0) && !keeps(epoch, 1) && keeps(epoch, 2) &&
+	                !KeepsMapping(epoch, base, SceKernelPageSize * 3u),
+	      "unmapping a page changed its neighbours, or not the page");
+	constexpr int Fixed = 0x10;
+	(void)map_at(reinterpret_cast<void*>(page(1)), phys_addr + static_cast<int64_t>(SceKernelPageSize), Fixed);
+	Check(test, keeps(epoch, 0) && !keeps(epoch, 1), "the same memory at the same place again hid the change");
+	epoch = MappingEpoch();
+	Check(test, keeps(epoch, 1), "a change from before the epoch counts");
+	auto* const second = map_at(nullptr, phys_addr, 0);
+	Check(test, !keeps(epoch, 0) && !keeps(epoch, 2), "a second mapping of the memory left its first one as it was");
+	CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(second), SceKernelPageSize), "KernelMunmap(second)");
+	epoch = MappingEpoch();
+	for (uint32_t i = 0; i < 100u; ++i) {
+		CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(elsewhere), SceKernelPageSize), "KernelMunmap(many)");
+		(void)map_at(elsewhere, other_addr, Fixed);
+	}
+	Check(test, keeps(epoch, 0), "many changes elsewhere changed a range");
+	for (uint32_t i = 0; i < 100u; ++i) {
+		CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(elsewhere), SceKernelPageSize), "KernelMunmap(more)");
+		(void)map_at(elsewhere, other_addr, Fixed);
+	}
+	Check(test, !keeps(epoch, 0), "more changes than are kept, but a range is known");
+	CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(elsewhere), SceKernelPageSize), "KernelMunmap(elsewhere)");
+	CheckOk(test, KernelReleaseDirectMemory(other_addr, SceKernelPageSize), "KernelReleaseDirectMemory(other)");
 	CheckOk(test, KernelReleaseDirectMemory(phys_addr, SceKernelPageSize * 3), "KernelReleaseDirectMemory");
 	Check(test, once(base) == 0u, "an unmapped page is known as mapped");
 	std::printf("[host]    %-48s ok\n", test);

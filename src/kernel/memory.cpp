@@ -177,11 +177,26 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
 
-// Changes at the begin and at the end of each change of a mapping.
+// Changes at the begin and at the end of each change of a mapping, so it is odd during one.
 static std::atomic<uint32_t> g_mapping_epoch {0};
+// Where the last changes were, by epoch / 2.
+constexpr uint32_t KeptMappingChanges = 256;
+struct ChangedRange {
+	std::atomic<uint64_t> begin {0};
+	std::atomic<uint64_t> end {0};
+};
+static std::array<ChangedRange, KeptMappingChanges> g_mapping_changes;
 
+// Under g_memory_state_mutex, exclusively, as only one change at a time can be told by the epoch.
 struct MappingChange {
-	MappingChange() { g_mapping_epoch.fetch_add(1u); }
+	// shared: guest memory at other addresses has the same backing. What was read there no longer has a stamp
+	// that tells of all stores, so the change counts for every address.
+	MappingChange(uint64_t vaddr, uint64_t size, bool shared) {
+		auto& change = g_mapping_changes[g_mapping_epoch.load() / 2u % KeptMappingChanges];
+		change.begin.store(shared ? 0u : vaddr, std::memory_order_release);
+		change.end.store(shared ? UINT64_MAX : vaddr + size, std::memory_order_release);
+		g_mapping_epoch.fetch_add(1u);
+	}
 	~MappingChange() { g_mapping_epoch.fetch_add(1u); }
 	KYTY_CLASS_NO_COPY(MappingChange);
 };
@@ -945,6 +960,29 @@ void CloseWrittenPages() {
 
 uint32_t MappingEpoch() {
 	return g_mapping_epoch.load(std::memory_order_acquire);
+}
+
+bool KeepsMapping(uint32_t epoch, uint64_t vaddr, uint64_t size) {
+	const auto now = g_mapping_epoch.load(std::memory_order_acquire);
+	if (now == epoch && now % 2u == 0) [[likely]] {
+		return true;
+	}
+	// From the one that was under way at that epoch, or came next, to the last one that has begun.
+	const auto first = epoch & ~1u;
+	const auto count = (((now + 1u) & ~1u) - first) / 2u;
+	if (count > KeptMappingChanges || size > UINT64_MAX - vaddr) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto& change = g_mapping_changes[(first / 2u + i) % KeptMappingChanges];
+		if (vaddr < change.end.load(std::memory_order_acquire) &&
+		    change.begin.load(std::memory_order_acquire) < vaddr + size) {
+			return false;
+		}
+	}
+	// None of them was overwritten meanwhile: the next change writes its range before the epoch tells of it.
+	std::atomic_thread_fence(std::memory_order_acquire);
+	return (((g_mapping_epoch.load(std::memory_order_relaxed) + 2u) & ~1u) - first) / 2u <= KeptMappingChanges;
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {

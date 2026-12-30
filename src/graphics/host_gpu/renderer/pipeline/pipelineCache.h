@@ -412,6 +412,10 @@ public:
 		};
 		Stage    vertex, pixel;
 		uint64_t shader_map = 0; // ShaderMapVersion() before the shaders were looked up.
+		uint32_t mappings   = 0; // LibKernel::Memory::MappingEpoch() then.
+		// GPU thread, for a stage that still holds: whether memory was mapped or unmapped since. What was worked
+		// out from the memory map beside the tables, as the sizes of buffers, is then to be done again.
+		[[nodiscard]] bool MapChanged() const;
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
@@ -435,7 +439,7 @@ public:
 	// vertex attributes and buffers are not looked at again: nothing between the draws of a run tells
 	// the guest that it may rewrite what they read.
 	[[nodiscard]] bool FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
-	                                          const DrawRenderState& state);
+	                                          DrawRenderState& state);
 	// The same for one stage.
 	[[nodiscard]] bool FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const;
 	// Statistics: why FinishStage has just refused the stage.

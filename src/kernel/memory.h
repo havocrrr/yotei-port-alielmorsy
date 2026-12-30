@@ -253,6 +253,9 @@ uint32_t               WatchedPageStamp(uint64_t vaddr);
 bool                   HasPageStamp(uint64_t vaddr, uint32_t stamp);
 void                   CloseWrittenPages();
 uint32_t               MappingEpoch();
+// Any thread. Whether every change of a mapping since that epoch leaves the range as it was: its own mapping,
+// and that no other address has the same memory. False also if the changes were too many to know.
+bool                   KeepsMapping(uint32_t epoch, uint64_t vaddr, uint64_t size);
 // Whether binding the range to a shader that may not touch it changes nothing the guest can see:
 // it is mapped, and a written range holds no image or metadata.
 bool                   CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written);

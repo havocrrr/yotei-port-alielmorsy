@@ -48,6 +48,8 @@ public:
 		uint32_t (*stamp)(uint64_t address)             = LibKernel::Memory::WatchedPageStamp;
 		bool (*holds)(uint64_t address, uint32_t stamp) = LibKernel::Memory::HasPageStamp;
 		uint32_t (*mappings)()                          = LibKernel::Memory::MappingEpoch;
+		// GPU thread: whether the changes of mappings since then leave the range alone.
+		bool (*keeps_mapping)(uint32_t since, uint64_t address, uint64_t size) = LibKernel::Memory::KeepsMapping;
 		// Helper, before it reads a list: closes the pages the guest wrote for it, so their stamps
 		// hold and the GPU thread finds them closed.
 		void (*close_written)()                         = LibKernel::Memory::CloseWrittenPages;
