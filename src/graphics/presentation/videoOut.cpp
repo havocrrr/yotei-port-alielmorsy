@@ -1205,7 +1205,8 @@ bool FlipQueue::Flip(bool early) {
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
-			due &= early ? (r.cfg->flip_rate == 0) : IsFlipDueLocked(*r.cfg);
+			due &= early ? (r.cfg->flip_rate == 0 && r.cfg->vblank_status.count > r.cfg->flip_vblank)
+			             : IsFlipDueLocked(*r.cfg);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
