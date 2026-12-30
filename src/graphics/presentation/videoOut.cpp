@@ -30,8 +30,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <list>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -220,6 +223,21 @@ public:
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
 	void Wait(VideoOutConfig& cfg, int index);
+	uint64_t ReadySeq() {
+		std::lock_guard lock(m_ready_mutex);
+		return m_ready_seq;
+	}
+	bool WaitReadyUntil(uint64_t seen, std::chrono::steady_clock::time_point until) {
+		std::unique_lock lock(m_ready_mutex);
+		return m_ready_cv.wait_until(lock, until, [&] { return m_ready_seq != seen; });
+	}
+	void WakePresent() {
+		{
+			std::lock_guard lock(m_ready_mutex);
+			++m_ready_seq;
+		}
+		m_ready_cv.notify_one();
+	}
 
 private:
 	enum class RequestState { Reserved, Ready, Presenting };
@@ -245,7 +263,10 @@ private:
 	const uint32_t       m_height;
 	Common::Mutex        m_mutex;
 	Common::CondVar      m_submit_slot_cond_var;
-	Common::CondVar      m_done_cond_var;
+	Common::CondVar         m_done_cond_var;
+	std::mutex              m_ready_mutex;
+	std::condition_variable m_ready_cv;
+	uint64_t                m_ready_seq = 0;
 	std::list<Request>   m_requests;
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
@@ -810,10 +831,16 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	using Clock       = std::chrono::steady_clock;
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 
+	static const bool adaptive_flip = [] {
+		const char* v = std::getenv("KYTY_ADAPTIVE_FLIP");
+		return v == nullptr ? true : v[0] != '0';
+	}();
+	bool                     last_presented = true;
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
 		const auto wake        = sleep_begin + total_wait;
+		bool       early_done  = false;
 		// Frames that frame generation holds back until before the next vblank.
 		while (const auto due = m_presenter.NextDue()) {
 			const auto now = Clock::now();
@@ -824,6 +851,30 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				Common::Thread::SleepNano(static_cast<uint64_t>((*due - now).count()));
 			}
 			m_presenter.PresentDue();
+		}
+		if (adaptive_flip && Config::GetPresentMode() != Config::PresentMode::Fifo &&
+		    !last_presented) {
+			constexpr auto margin = std::chrono::microseconds(1500);
+			while (!token.stop_requested()) {
+				const auto now = Clock::now();
+				if (now + margin >= wake) {
+					break;
+				}
+				const auto seq = m_flip_queue.ReadySeq();
+				if (!early_done && Common::GuestPause::PausedForNs() == 0 && m_flip_queue.Flip()) {
+					early_done = true;
+					break;
+				}
+				if (m_flip_queue.WaitReadyUntil(seq, wake - margin)) {
+					if (!early_done && !token.stop_requested() &&
+					    Common::GuestPause::PausedForNs() == 0) {
+						early_done = m_flip_queue.Flip();
+						if (early_done) {
+							break;
+						}
+					}
+				}
+			}
 		}
 		if (const auto wait = wake - Clock::now(); wait.count() > 0) {
 			Common::Thread::SleepNano(static_cast<uint64_t>(wait.count()));
@@ -839,7 +890,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if (!guest_paused) {
 			VblankBegin();
 		}
-		bool presented = !guest_paused && m_flip_queue.Flip();
+		bool presented = early_done || (!guest_paused && m_flip_queue.Flip());
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
@@ -861,6 +912,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if (!guest_paused) {
 			VblankEnd();
 		}
+		last_presented = presented;
 
 		total_wait += period - (Clock::now() - frame_begin);
 		if (total_wait.count() < 0) {
@@ -1068,6 +1120,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
 		m_mutex.Unlock();
+		WakePresent();
 		return;
 	}
 	auto  cancelled = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
