@@ -224,10 +224,11 @@ inline bool g_skip_empty_submits = [] {
 }();
 
 // The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
-// Those of 1.512, then those of 02.002.000 in the same order.
+// Those of 1.512, then those of 02.002.000 in the same order. 0x954024f4f04f71f9 is excluded because
+// it caused heavy CPU/GPU wait stalls (5.46 s/28s) in nighttime camp scenes.
 inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
                                                       0x45901a54018384eaull, 0x666c48a90778606cull,
-                                                      0xfa1d388fee13854bull, 0x954024f4f04f71f9ull,
+                                                      0xfa1d388fee13854bull,
                                                       0x6540d35b864ba0a8ull, 0x9343b120cf56a68cull};
 
 } // namespace Libs::Graphics
