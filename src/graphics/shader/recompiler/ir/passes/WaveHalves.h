@@ -27,13 +27,29 @@ constexpr bool SplitsPieceLoops(uint64_t shader_hash) {
 		case 0xb308d10b60a20d6aull:
 		case 0x0c90949edd154e7bull:
 		case 0x34039394b5884c9aull:
+		case 0xd695197c25fb798aull:
+		case 0x7f9445ed2207a3efull:
+		case 0x0734648114135342ull:
+		case 0x599118e2cdbfffdbull:
+		case 0xa4c38e81e8043cd7ull:
+		case 0xc2bf8069153c6232ull:
 		// These also place particles on a mesh, see MeshWalkCount.
 		case 0xd7587a2c21acb403ull:
 		case 0xfabe2a67e496929aull:
 		case 0x9ef8d7490c3c2086ull:
 		case 0x2c38c3b24c35f102ull:
 		case 0xc5423e10d3225ce2ull:
-		case 0x3c1ecbf1eaf43cf7ull: return true;
+		case 0x3c1ecbf1eaf43cf7ull:
+		case 0x85345fc443c5178full:
+		case 0x73b6a2fc1ccbbf27ull:
+		case 0x1644eb398013a14eull:
+		case 0x88ed2a5653800e9cull:
+		case 0xa893be6e5bb32506ull:
+		case 0x503a70b8f33a55bbull:
+		case 0xe61c8f3963243550ull:
+		case 0x3abc17d816d88696ull:
+		case 0x44da548ff7af7310ull:
+		case 0x4d48fdfdfeff638full: return true;
 		default: return false;
 	}
 }

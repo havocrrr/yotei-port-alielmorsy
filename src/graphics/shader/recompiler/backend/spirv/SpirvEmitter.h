@@ -52,8 +52,21 @@ constexpr bool PlacesMeshParticles(uint64_t shader_hash) {
 // How often a shader walks the triangles of a mesh as above, or 0 for all others.
 constexpr uint32_t MeshWalkCount(uint64_t shader_hash) {
 	// Of 02.002.000. Not in PlacesMeshParticles: where their srt words lie was not checked.
-	if (shader_hash == 0xd7587a2c21acb403ull || shader_hash == 0xfabe2a67e496929aull) return 5u;
-	return PlacesMeshParticles(shader_hash) ? 4u : 0u;
+	switch (shader_hash) {
+		case 0x85345fc443c5178full:
+		case 0x73b6a2fc1ccbbf27ull:
+		case 0x1644eb398013a14eull:
+		case 0x88ed2a5653800e9cull: return 4u;
+		case 0xd7587a2c21acb403ull:
+		case 0xfabe2a67e496929aull:
+		case 0xa893be6e5bb32506ull:
+		case 0x503a70b8f33a55bbull:
+		case 0xe61c8f3963243550ull:
+		case 0x3abc17d816d88696ull:
+		case 0x44da548ff7af7310ull:
+		case 0x4d48fdfdfeff638full: return 5u;
+		default: return PlacesMeshParticles(shader_hash) ? 4u : 0u;
+	}
 }
 
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
