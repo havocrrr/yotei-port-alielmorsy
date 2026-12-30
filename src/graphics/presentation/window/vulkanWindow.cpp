@@ -543,7 +543,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
 	}
-	graphics.low_latency2_enabled = add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+	const bool has_present_id = HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+	if (has_present_id && HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+		add(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+		graphics.low_latency2_enabled = add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+	} else {
+		graphics.low_latency2_enabled = false;
+	}
 	if (!add(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
 	}
