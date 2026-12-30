@@ -911,8 +911,10 @@ bool BufferCache::GpuWritesFinished(uint64_t vaddr) {
 }
 
 void BufferCache::CopyHostStores() {
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
+	static thread_local std::vector<vk::BufferCopy> copies;
+	static thread_local std::vector<BufferUpload>   uploads;
+	copies.clear();
+	uploads.clear();
 	uint64_t                    total_size = 0;
 	const auto                  stores     = m_host_stores.Take();
 	stores.ForEach([&](uint64_t begin, uint64_t end) {
@@ -2324,6 +2326,33 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			}
 		}
 	}
+	// Second fast-path when FindPageLookup misses (slot collision or unticked buffer) but caller already
+	// resolved a valid BufferId: skip SynchronizeBuffer completely when CPU-unmodified.
+	if (!is_written && !IsBufferInvalid(id)) {
+		auto& buffer = m_slot_buffers[id];
+		if (buffer.IsInBounds(vaddr, size) && !(m_in_place_range_count != 0 && buffer.in_place) &&
+		    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+			bool has_image = false;
+			if (is_texel_buffer) {
+				m_texture_cache.ForEachImageWithAddress(vaddr,
+				                                        [&](ImageId, Image&) { has_image = true; });
+			}
+			if (!has_image) [[likely]] {
+				TouchBuffer(buffer);
+				const auto  page = vaddr >> CACHING_PAGEBITS;
+				const auto& slot = m_page_lookups[page % PAGE_LOOKUPS];
+				m_lookups_done++;
+				m_lookups_taken +=
+				    slot.page != page && slot.page != UINT64_MAX && slot.tick == m_gc_tick ? 1u
+				                                                                           : 0u;
+				NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
+				if (g_front_copies == 2) [[unlikely]] {
+					NoteBoundBytes(vaddr, size);
+				}
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
+	}
 
 	if (m_in_place_range_count != 0) [[unlikely]] {
 		if (is_written) {
@@ -3046,8 +3075,10 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
 	}();
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
+	static thread_local std::vector<vk::BufferCopy> copies;
+	static thread_local std::vector<BufferUpload>   uploads;
+	copies.clear();
+	uploads.clear();
 	uint64_t                    total_size = 0;
 	uint64_t                    joined     = 0;
 	const auto synchronize = [&](uint64_t begin, uint64_t end) {
