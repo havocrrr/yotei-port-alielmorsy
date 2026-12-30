@@ -1061,8 +1061,8 @@ void CommandProcessor::ProcessBetweenPackets() {
 }
 
 // Whether nothing the packet does can wait for or be seen by the draws noted before it, or by the
-// dispatches if those are noted.
-static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatches) {
+// dispatches if those are noted. flushed: a flush lies behind one of them, so what it writes counts from there on.
+static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatches, bool flushed) {
 	switch (opcode) {
 		case Pm4::IT_DISPATCH_DIRECT: return dispatches;
 		case Pm4::IT_DRAW_INDEX_2:
@@ -1080,12 +1080,41 @@ static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatche
 			       (!g_guest_markers && (code == Pm4::R_PUSH_MARKER || code == Pm4::R_POP_MARKER ||
 			                             code == Pm4::R_SET_MARKER));
 		}
-		// The long form branches on memory.
-		case Pm4::IT_INDIRECT_BUFFER: return KYTY_PM4_LEN(packet[0]) == 4u;
+		case Pm4::IT_PRIME_UTCL2: return true; // Fetches ahead.
+		// Read here, and a noted dispatch may have to write it first. The long form branches on memory.
+		case Pm4::IT_INDIRECT_BUFFER: return !flushed && KYTY_PM4_LEN(packet[0]) == 4u;
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return !flushed;
 		// Also flips, waits for them and resets of the queue.
 		case Pm4::IT_SET_UCONFIG_REG:
 		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] != Pm4::SQ_THREAD_TRACE_USERDATA_2;
 		default: return g_cp_op_keeps_draw_run[opcode];
+	}
+}
+
+// Whether the packet only orders the draws and dispatches before it against those after it: it ends the draw
+// window and does nothing else, so noted draws can wait behind it. See TriggerEvent and CpOpAcquireMem.
+static bool OnlyOrdersWork(const uint32_t* packet, uint32_t opcode) {
+	if (opcode == Pm4::IT_ACQUIRE_MEM) {
+		// The long form can write GPU-written images back for the guest.
+		const auto header = packet[0] & ~1u;
+		return header == 0xc0055800u || (header == 0xc0065800u && (packet[7] & 0x9800u) != 0x8000u);
+	}
+	if (opcode != Pm4::IT_EVENT_WRITE) {
+		return false;
+	}
+	const auto index = (packet[1] >> 8u) & 7u;
+	switch (packet[1] & 0x3fu) {
+		case 0x07u:
+		case 0x0fu:
+		case 0x10u: return true;
+		case 0x16u:
+		case 0x2au:
+		case 0x2cu:
+		case 0x2eu:
+		case 0x31u: return index == 0u || index == 7u;
+		default: return false;
 	}
 }
 
@@ -1299,7 +1328,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
-		if (noted && !KeepsDrawRun(packet, opcode, draw_runs->HoldsDispatches())) {
+		if (noted && OnlyOrdersWork(packet, opcode)) {
+			if (read_ahead != nullptr && read_ahead->NextPacket(packet, opcode)) [[unlikely]] {
+				ResumeReadAhead(execution);
+			}
+			m_renderer.GetDrawRuns()->NoteFlush(opcode == Pm4::IT_EVENT_WRITE && (packet[1] & 0x3fu) == 0x07u);
+			if (BurnProbe::Enabled()) [[unlikely]] {
+				BurnProbe::OnPacket(opcode);
+			}
+			EXIT_IF(KYTY_PM4_LEN(packet_header) > remaining_dw);
+			cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+			execution.m_made_progress = true;
+			continue;
+		}
+		if (noted && !KeepsDrawRun(packet, opcode, draw_runs->HoldsDispatches(), draw_runs->HasOpenFlushes())) {
 			RecordNotedDraws();
 			ProcessBetweenPackets();
 		}
@@ -1440,7 +1482,8 @@ bool CommandProcessor::NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>&
 		return false;
 	}
 	if (runs->Full()) [[unlikely]] {
-		RecordNotedDraws();
+		RecordNotedDraws(DrawRuns::MaxDraws - DrawRuns::DrawsPerPart);
+		PerfDiag::GetStats().run_parts.fetch_add(1, std::memory_order_relaxed);
 	}
 	runs->Add(std::visit([](const auto& draw) { return NotedArgs {draw}; }, args),
 	          m_renderer.GetPipelineCache().GetReadAhead()->Here(), PerfDiag::g_cp_opcode,
@@ -1454,7 +1497,7 @@ bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t
 	const auto* execution = g_current_execution;
 	const bool  threads   = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	const auto  can_note  = [&] {
-		return pipelines.CanNoteDispatch(m_sh_ctx.GetCs(), threads, m_renderer.GetBufferCache().DrawWindow(),
+		return pipelines.CanNoteDispatch(m_sh_ctx.GetCs(), threads, runs->Window(),
 		                                 GetScheduler().WorkCount());
 	};
 	// A dispatch that ran before and waits for GPU-written words goes on as it began.
@@ -1481,7 +1524,26 @@ bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t
 	return true;
 }
 
-void CommandProcessor::RecordNotedDraws() {
+void CommandProcessor::RepeatFlushes(const NotedFlushes& flushes) {
+	if (flushes.count == 0) {
+		return;
+	}
+	ProcessBetweenPackets();
+	m_renderer.GetPageManager().FinishCloses();
+	for (uint32_t i = 0; i < flushes.count; ++i) {
+		m_renderer.GetBufferCache().EndDrawWindow();
+	}
+	m_renderer.GetDrawRuns()->FlushesDone(flushes.count);
+	PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, Pm4::IT_ACQUIRE_MEM);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Packet(Pm4::IT_ACQUIRE_MEM);
+	}
+	if (flushes.compute) {
+		m_stops_for_compute = GetScheduler().ComputeBehind();
+	}
+}
+
+void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 	auto* runs = m_renderer.GetDrawRuns();
 	if (runs == nullptr || runs->Empty()) {
 		return;
@@ -1493,6 +1555,7 @@ void CommandProcessor::RecordNotedDraws() {
 	do {
 		const DispatchRepeats::TimedDispatch timed(runs->HoldsDispatches());
 		auto& draw = runs->Next();
+		RepeatFlushes(draw.flushes);
 		// The first follows on what was done before its packet.
 		ProcessBetweenPackets();
 		read_ahead.GoTo(draw.place);
@@ -1528,7 +1591,10 @@ void CommandProcessor::RecordNotedDraws() {
 		}
 		EXIT_IF(!drawn); // Only draws whose records the CPU has to read are not, and those are not noted.
 		runs->Done();
-	} while (!runs->Empty());
+	} while (runs->Pending() > kept);
+	if (runs->Empty()) [[likely]] {
+		RepeatFlushes(runs->TakeFlushes());
+	}
 	// Before the caller can submit: a write noted for a later tick than its dispatch on the compute queue
 	// would count as finished without it.
 	if (m_renderer.GetBufferCache().StampGpuWrites()) {

@@ -126,7 +126,6 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	slot.progress.store(Progress::Waiting, std::memory_order_relaxed);
 	slot.owner.store(0, std::memory_order_relaxed);
 	if (Empty()) {
-		m_waking     = false;
 		m_first      = m_added;
 		m_dispatches = dispatch;
 	}
@@ -147,7 +146,8 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.state.indirect_draw    = records.address != 0;
 	draw.place       = place;
 	draw.opcode      = opcode;
-	draw.window      = m_context.GetBufferCache().DrawWindow();
+	draw.window      = Window();
+	draw.flushes     = TakeFlushes();
 	if (dispatch) {
 		draw.shaders.SetCs(registers.shaders.GetCs());
 		draw.context = nullptr;
@@ -155,10 +155,16 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 		draw.user_config = registers.user_config;
 		draw.shaders     = registers.shaders;
 		if (context_changed || Empty()) {
-			draw.own_context = registers.context;
-			draw.context     = &draw.own_context;
+			// The slots take turns by the number of the context, not of the draw. The draws that wait have fewer
+			// contexts than there are slots, so this one's is free, also if one from long ago is still in use.
+			draw.context_number = ++m_contexts;
+			auto& own           = At(m_contexts).draw.own_context;
+			own                 = registers.context;
+			draw.context        = &own;
 		} else {
-			draw.context = At(m_added - 1u).draw.context;
+			const auto& previous = At(m_added - 1u).draw;
+			draw.context         = previous.context;
+			draw.context_number  = previous.context_number;
 		}
 	}
 	m_added++;
@@ -170,6 +176,18 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 		m_wake.fetch_add(1);
 		m_wake.notify_all();
 	}
+}
+
+void DrawRuns::NoteFlush(bool compute) {
+	EXIT_IF(Empty());
+	m_flushes.count++;
+	m_flushes.compute |= compute;
+	m_open_flushes++;
+	PerfDiag::GetStats().run_flushes.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t DrawRuns::Window() const {
+	return m_context.GetBufferCache().DrawWindow() + m_open_flushes;
 }
 
 NotedDraw& DrawRuns::Next() {

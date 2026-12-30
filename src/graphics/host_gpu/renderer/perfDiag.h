@@ -340,6 +340,8 @@ struct Stats {
 	Counter                           run_wait_peak {0};
 	Counter                           draws_noted {0}; // See KYTY_WORKER_READS.
 	Counter                           draws_prepared {0};
+	Counter                           run_flushes {0}; // Flushes kept inside a DrawRuns run.
+	Counter                           run_parts {0};   // Full runs recorded in parts.
 	Counter                           indirect_noted {0}; // Of the noted ones.
 	Counter                           indirect_at_once {0};
 	Counter                           lookups_used {0}; // See BufferCache::m_lookups_used.
@@ -1211,7 +1213,7 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out,
 	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu | with "
 	             "dispatches: fetched ahead %.1f, waited for a thread %.1f times, %.3f ms, longest %.3f ms | "
-	             "indirect draws noted %.1f, done at once %.1f\n",
+	             "indirect draws noted %.1f, done at once %.1f | flushes kept %.1f, parts %.1f\n",
 	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.draws_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)),
@@ -1220,7 +1222,9 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.run_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 / frames,
 	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6,
 	             s.indirect_noted.exchange(0, std::memory_order_relaxed) / frames,
-	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames);
+	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_flushes.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_parts.exchange(0, std::memory_order_relaxed) / frames);
 	for (size_t kind = 0; kind < s.run_misses.size(); ++kind) {
 		std::fprintf(out, "    %s not prepared, per frame:", kind == 0 ? "draws" : "dispatches");
 		for (size_t why = 0; why < kRunMissNames.size(); ++why) {

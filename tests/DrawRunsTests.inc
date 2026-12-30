@@ -91,8 +91,7 @@ struct DrawRunsTestAccess {
   static void PlantDifference(DrawRuns &runs, bool plant) { runs.m_plants_difference = plant; }
   // Whether the last draw was in the run of the one before it, without a context register between them.
   static bool LastContinued(const DrawRuns &runs) {
-    const auto &last = runs.At(runs.m_added - 1u).draw;
-    return last.context != &last.own_context;
+    return runs.At(runs.m_added - 1u).draw.context_number == runs.At(runs.m_added - 2u).draw.context_number;
   }
 };
 
@@ -411,6 +410,31 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
         }
         runs->Done();
       }
+      // While a run goes on, a new context must not take the place of one that a waiting draw still has.
+      const auto add = [&](u32 mark, bool changed) {
+        registers.SetViewportZMax(0, static_cast<float>(mark));
+        runs->Add(DrawAutoArgs{.vertex_count = 3, .instance_count = 1},
+                  {again.get(), commands.data() + draw_at[0]}, Pm4::IT_DRAW_INDEX_AUTO,
+                  {registers, processor.GetUcfg(), processor.GetShCtx()}, changed);
+      };
+      std::deque<u32> marks;
+      const auto take = [&] {
+        Require(name, "own context",
+                runs->Next().context->GetScreenViewport().viewports[0].zmax == static_cast<float>(marks.front()),
+                "a waiting draw lost its context");
+        runs->Done();
+        marks.pop_front();
+      };
+      for (u32 i = 0; i < 1000; ++i) {
+        // Runs of one context and of one for each draw, in turn.
+        const bool changed = i == 0 || i % 300 >= 150;
+        marks.push_back(changed ? i : marks.back());
+        add(marks.back(), changed);
+        if (!runs->Full()) continue;
+        while (runs->Pending() > DrawRuns::MaxDraws - DrawRuns::DrawsPerPart) take();
+      }
+      while (!runs->Empty()) take();
+      registers.SetViewportZMax(0, 1);
       ahead->End(true);
 
       // The first reader by address of a draw window closes the pages the guest wrote, once.
@@ -652,6 +676,10 @@ void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
       words[11] = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u) |
                   (describes_nothing(i) ? 2u << 20u : 0u);
       const auto table = tables + i * step;
+      if (i % 5 == 4) {
+        list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u,
+                                 KYTY_PM4(8, Pm4::IT_ACQUIRE_MEM, 0), 0, 0, 0, 0, 0, 0, 0});
+      }
       list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0,
                                static_cast<u32>(table), static_cast<u32>(table >> 32u), value(i),
                                KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
@@ -686,8 +714,14 @@ void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
       ahead->Begin(submitted.get());
       Pm4Execution execution;
       const auto began = std::chrono::steady_clock::now();
+      const auto window = context.GetBufferCache().DrawWindow(), kept = PerfDiag::GetStats().run_flushes.load();
       Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
               "the command processor did not finish the packets");
+      Require(name, "draw windows", context.GetBufferCache().DrawWindow() == window + count / 5 * 2,
+              "a flush did not end its draw window, or ended two");
+      Require(name, "flushes within runs",
+              g_dispatch_runs == 0 || round == 0 || PerfDiag::GetStats().run_flushes.load() > kept,
+              "every flush ended a run");
       if (round == 1) waits = 0;
       if (round > 1) recording += std::chrono::steady_clock::now() - began;
       ahead->End(true);
