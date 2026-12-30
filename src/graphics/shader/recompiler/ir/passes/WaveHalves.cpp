@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -965,6 +966,132 @@ bool LanesIgnoreGrouping(const BlockList& blocks) {
 	return true;
 }
 
+bool LoadFollowsStore(const Program& program) {
+	enum Memory : uint32_t { Buffers = 1, Images = 2 };
+	struct Access {
+		uint32_t reads = 0, writes = 0;
+	};
+	const auto access_of = [&](const Inst& inst) {
+		const auto op      = inst.GetOpcode();
+		const auto buffer  = BufferAccessOf(op);
+		const auto address = AddressOpcodeInfoOf(op).access;
+		const auto image   = ImageOpcodeInfoOf(op).access;
+		Access     access;
+		if (buffer == BufferAccess::Read || buffer == BufferAccess::Atomic || address == AddressAccess::Read ||
+		    op == ValueOpcode::BvhIntersect || op == ValueOpcode::Bvh8Intersect) {
+			access.reads |= Buffers;
+		}
+		if (buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write) {
+			access.writes |= Buffers;
+		}
+		if (image == ImageAccess::Write || image == ImageAccess::Atomic) access.writes |= Images;
+		if (image == ImageAccess::Atomic) access.reads |= Images;
+		if (image == ImageAccess::Read) {
+			const auto& resource =
+			    program.info.images.at(program.memory_info[inst.Flags<MemoryFlags>().index].resource);
+			if (resource.written || resource.atomic) access.reads |= Images;
+		}
+		return access;
+	};
+	std::unordered_map<const Block*, uint32_t> stored; // What stores can have come before a block.
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (const auto* block: program.blocks) {
+			auto open = stored[block];
+			for (const auto& inst: *block) {
+				const auto access = access_of(inst);
+				if ((open & access.reads) != 0u) return true;
+				open |= access.writes;
+			}
+			for (const auto* next: block->ImmSuccessors()) {
+				auto& before = stored[next];
+				changed |= (open & ~before) != 0u;
+				before |= open;
+			}
+		}
+	}
+	return false;
+}
+
+bool LaneMovesStayInHalves(const Program& program) {
+	std::unordered_set<const Inst*> own_words; // Selects of the word with the lane's own bit.
+	const auto is_word = [](Value value, ValueOpcode op, const Inst* of, uint32_t index) {
+		const auto* word = Producer(value, op);
+		return word != nullptr && word->Arg(0).Resolve().TryInstruction() == of &&
+		       word->Arg(1).Resolve() == Value(index);
+	};
+	const auto is_low_lane = [](Value value) {
+		const auto* less = Producer(value, ValueOpcode::ULessThan32);
+		return less != nullptr && Producer(less->Arg(0), ValueOpcode::LaneId) != nullptr &&
+		       less->Arg(1).Resolve() == Value(32u);
+	};
+	const auto selects_own_word = [&](const Inst& wqm) {
+		return std::ranges::all_of(wqm.Uses(), [&](const Use& word) {
+			return word.user->GetOpcode() == ValueOpcode::CompositeExtractU64 &&
+			       std::ranges::all_of(word.user->Uses(), [&](const Use& use) {
+				       const auto& select = *use.user;
+				       if (select.GetOpcode() != ValueOpcode::SelectU32 || !is_low_lane(select.Arg(0)) ||
+				           !is_word(select.Arg(1), ValueOpcode::CompositeExtractU64, &wqm, 0u) ||
+				           !is_word(select.Arg(2), ValueOpcode::CompositeExtractU64, &wqm, 1u)) {
+					       return false;
+				       }
+				       own_words.insert(&select);
+				       return true;
+			       });
+		});
+	};
+	const auto is_quad_mask = [&](const Inst& ballot) {
+		return std::ranges::all_of(ballot.Uses(), [&](const Use& word) {
+			return word.user->GetOpcode() == ValueOpcode::CompositeExtractU32x4 &&
+			       std::ranges::all_of(word.user->Uses(), [&](const Use& use) {
+				       const auto& pair = *use.user;
+				       return pair.GetOpcode() == ValueOpcode::CompositeConstructU64 &&
+				              is_word(pair.Arg(0), ValueOpcode::CompositeExtractU32x4, &ballot, 0u) &&
+				              is_word(pair.Arg(1), ValueOpcode::CompositeExtractU32x4, &ballot, 1u) &&
+				              std::ranges::all_of(pair.Uses(), [&](const Use& wqm) {
+					              return wqm.user->GetOpcode() == ValueOpcode::WqmU64 &&
+					                     selects_own_word(*wqm.user);
+				              });
+			       });
+		});
+	};
+	std::vector<const Inst*> lanes;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (op == ValueOpcode::DppMoveU32 || op == ValueOpcode::DppUpdateU32) {
+				if (inst.Flags<DppMoveFlags>().row_mask != 0xfu) return false; // By the number of the row.
+			} else if (op == ValueOpcode::Ballot) {
+				if (!is_quad_mask(inst)) return false;
+			} else if (op == ValueOpcode::LaneId) {
+				lanes.push_back(&inst);
+			} else if (BufferAccessOf(op) != BufferAccess::None && op != ValueOpcode::ReadConstBuffer) {
+				// ADD_TID_ENABLE takes the lane's number in the wave.
+				const auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
+				if (memory.kind == ResourceKind::IndirectBuffer) return false;
+				const auto  adds_lane = [&](uint32_t resource) {
+					return (program.info.buffers.at(resource).packed_stride & (1u << 20u)) != 0u;
+				};
+				if (memory.kind == ResourceKind::Buffer &&
+				    (adds_lane(memory.resource) ||
+				     std::ranges::any_of(program.info.buffers.at(memory.resource).indirect_resources, adds_lane))) {
+					return false;
+				}
+			}
+		}
+	}
+	return std::ranges::all_of(lanes, [&](const Inst* lane) {
+		return std::ranges::all_of(lane->Uses(), [&](const Use& use) {
+			const auto& user = *use.user;
+			if (user.GetOpcode() == ValueOpcode::BitwiseAnd32) return user.Arg(1).Resolve() == Value(31u);
+			return user.GetOpcode() == ValueOpcode::ULessThan32 &&
+			       std::ranges::all_of(user.Uses(), [&](const Use& select) {
+				       return select.operand == 0u && own_words.contains(select.user);
+			       });
+		});
+	});
+}
+
 PieceLoops SplitPieceLoops(Program& program) {
 	PieceLoops result;
 	if (program.stage != ShaderType::Compute || program.wave_size != 64u ||
@@ -988,6 +1115,136 @@ PieceLoops SplitPieceLoops(Program& program) {
 	// Only now, as the graph knows the instructions from before.
 	for (auto& loop: loops) loop.Split();
 	result.split = static_cast<uint32_t>(loops.size());
+	return result;
+}
+
+namespace {
+
+enum LdsAccess : uint32_t { LdsLoad = 1, LdsStore = 2, LdsAtomic = 4 };
+
+// Whether the address is the lane's own slot, as DS_READ_ADDTID and DS_WRITE_ADDTID make it for spills.
+bool IsOwnSlot(Value address) {
+	const auto is_slot = [](Value value) {
+		const auto* shift = value.Resolve().TryInstruction();
+		if (shift == nullptr || shift->GetOpcode() != ValueOpcode::ShiftLeftLogical32 ||
+		    shift->Arg(1).Resolve() != Value(2u)) {
+			return false;
+		}
+		const auto* lane = shift->Arg(0).Resolve().TryInstruction();
+		return lane != nullptr && lane->GetOpcode() == ValueOpcode::LaneId;
+	};
+	const auto* sum = address.Resolve().TryInstruction();
+	return is_slot(address) || (sum != nullptr && sum->GetOpcode() == ValueOpcode::IAdd32 &&
+	                            (is_slot(sum->Arg(0)) || is_slot(sum->Arg(1))));
+}
+
+uint32_t LdsAccessOf(const Program& program, const Inst& inst) {
+	uint32_t access = 0;
+	switch (SharedAccessOf(inst.GetOpcode())) {
+		case SharedAccess::Read: access = LdsLoad; break;
+		case SharedAccess::Write: access = LdsStore; break;
+		case SharedAccess::Atomic:
+		case SharedAccess::Append:
+		case SharedAccess::Consume: access = LdsAtomic; break;
+		case SharedAccess::ReadWrite: // The BVH stack, of which each lane has its own.
+		case SharedAccess::None: return 0;
+	}
+	const auto kind = program.memory_info[inst.Flags<MemoryFlags>().index].kind;
+	return kind == ResourceKind::Lds && !IsOwnSlot(inst.Arg(0)) ? access : 0;
+}
+
+// The accesses of other lanes that have to be done before.
+// shortcut: assumes that stores with nothing between them go to different words, as in the shaders read,
+// and that the order of atomics does not matter. Let stores and atomics await their own kind if one differs.
+constexpr uint32_t Awaits(uint32_t access) {
+	return access == LdsStore ? LdsLoad | LdsAtomic : access == LdsLoad ? LdsStore | LdsAtomic : LdsLoad | LdsStore;
+}
+
+} // namespace
+
+WaveBarriers FindWaveBarriers(const Program& program) {
+	WaveBarriers                               result;
+	std::unordered_map<const Inst*, uint32_t>  accesses;
+	std::unordered_map<const Block*, uint32_t> open; // Accesses since the last barrier, where the block begins.
+	uint32_t                                   kinds = 0;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			// Threads part in loops that SplitPieceLoops has split, and a barrier there would hang.
+			if (inst.GetOpcode() == ValueOpcode::ThreadVote) return result;
+			if (const auto access = LdsAccessOf(program, inst); access != 0) {
+				accesses.emplace(&inst, access);
+				kinds |= access;
+			}
+		}
+	}
+	if ((kinds & (kinds - 1u)) == 0u) return result;
+
+	// What is open at the end of the block, with barriers wherever an access needs one.
+	const auto walk = [&](const Block* block, uint32_t before, bool place) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == ValueOpcode::Barrier) before = 0;
+			const auto found = accesses.find(&inst);
+			if (found == accesses.end()) continue;
+			if ((before & Awaits(found->second)) != 0u) {
+				before = 0;
+				if (place) result.before.insert(&inst);
+			}
+			before |= found->second;
+		}
+		return result.at_end.contains(block) ? 0u : before;
+	};
+	// Whether a path from the end of the block leads to a block that `visit` says yes to. It says no to go on,
+	// and nothing to end the path.
+	const auto leads = [](const Block* block, auto&& visit) {
+		std::vector<const Block*>        work(block->ImmSuccessors().begin(), block->ImmSuccessors().end());
+		std::unordered_set<const Block*> seen(work.begin(), work.end());
+		while (!work.empty()) {
+			const auto* next = work.back();
+			work.pop_back();
+			const std::optional<bool> answer = visit(next);
+			if (!answer) continue;
+			if (*answer) return true;
+			for (const auto* after: next->ImmSuccessors()) {
+				if (seen.insert(after).second) work.push_back(after);
+			}
+		}
+		return false;
+	};
+	const auto loops = [&](const Block* block) {
+		return leads(block, [&](const Block* next) { return std::optional(next == block); });
+	};
+	// A barrier that would come in a loop goes before it, if what it waits for is not in a loop.
+	for (size_t index = program.blocks.size(); index-- > 0;) {
+		const auto* block = program.blocks[index];
+		const auto  left  = walk(block, 0, false);
+		if (left == 0 || loops(block)) continue;
+		if (leads(block, [&](const Block* next) -> std::optional<bool> {
+			    for (const auto& inst: *next) {
+				    if (inst.GetOpcode() == ValueOpcode::Barrier) return std::nullopt;
+				    const auto found = accesses.find(&inst);
+				    if (found == accesses.end() || (left & Awaits(found->second)) == 0u) continue;
+				    return loops(next) ? std::optional(true) : std::nullopt;
+			    }
+			    if (result.at_end.contains(next)) return std::nullopt;
+			    return false;
+		    })) {
+			result.at_end.insert(block);
+		}
+	}
+	// `open` only grows, so it holds for the barriers placed at the end, too.
+	std::vector<const Block*> work(program.blocks.rbegin(), program.blocks.rend());
+	while (!work.empty()) {
+		const auto* block = work.back();
+		work.pop_back();
+		const auto left = walk(block, open[block], false);
+		for (const auto* next: block->ImmSuccessors()) {
+			if ((left & ~open[next]) != 0u) {
+				open[next] |= left;
+				work.push_back(next);
+			}
+		}
+	}
+	for (const auto* block: program.blocks) walk(block, open[block], true);
 	return result;
 }
 

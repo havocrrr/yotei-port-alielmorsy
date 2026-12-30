@@ -283,6 +283,139 @@ TEST(PieceLoops, RefusesWhatThreadsMayNotDoAlone) {
 	EXPECT_EQ(SplitResult(Flaw::DivisionBeside), "a division beside the work");
 }
 
+// What comes before a load, by the kind of memory. Images: 0 is written, 1 only read, 2 both.
+TEST(LoadFollowsStore, TellsMemoriesApart) {
+	enum Step { StoreBuffer, LoadBuffer, LoadAddress, AddBuffer, StoreImage0, StoreImage2, ReadImage1, ReadImage2 };
+	const auto follows = [](std::initializer_list<Step> steps, bool in_loop = false) {
+		Program program;
+		program.stage = Libs::Graphics::ShaderType::Compute;
+		program.info.images.resize(3u);
+		program.info.images[0].written = program.info.images[2].written = true;
+		program.memory_info.resize(5u);
+		for (uint32_t image = 0; image < 3u; ++image) {
+			program.memory_info[image].kind     = ResourceKind::Image;
+			program.memory_info[image].resource = image;
+		}
+		program.memory_info[3].kind = ResourceKind::Buffer;
+		program.memory_info[4].kind = ResourceKind::ScalarAddress;
+		auto& block = *program.blocks.emplace_back(
+		    program.block_storage.emplace_back(std::make_unique<Block>()).get());
+		const auto emit = [&](Op op, std::initializer_list<Value> args, uint32_t memory = 0) {
+			auto& inst = block.AppendNewInst(op, args);
+			if (memory != 0u || op == Op::ImageWrite) inst.SetFlags(MemoryFlags {.index = memory});
+			return Value(&inst);
+		};
+		const Value zero(0u), active(true);
+		const auto  buffer  = emit(Op::GetBufferResource, {zero, zero, zero, zero});
+		const auto  pointer = emit(Op::GetAddressResource, {zero, zero});
+		const auto  image   = emit(Op::GetImageResource, {zero, zero, zero, zero, zero, zero, zero, zero});
+		const auto  address = emit(Op::MakeImageAddress, {zero, zero, zero, zero, zero, zero, zero, zero, zero,
+		                                                  zero, zero, zero, zero});
+		const auto  texel   = emit(Op::CompositeConstructU32x4, {zero, zero, zero, zero});
+		for (const auto step: steps) {
+			switch (step) {
+				case StoreBuffer: emit(Op::StoreBufferU32, {buffer, zero, zero, zero, zero, active}, 3u); break;
+				case LoadBuffer: emit(Op::LoadBufferU32, {buffer, zero, zero, zero, active}, 3u); break;
+				case AddBuffer: emit(Op::BufferAtomicIAdd32, {buffer, zero, zero, zero, zero, active}, 3u); break;
+				case LoadAddress: emit(Op::LoadAddressU32, {pointer, zero, zero, active}, 4u); break;
+				case StoreImage0: emit(Op::ImageWrite, {image, address, texel, active}, 0u); break;
+				case StoreImage2: emit(Op::ImageWrite, {image, address, texel, active}, 2u); break;
+				case ReadImage1: emit(Op::ImageRead, {image, address, active}, 1u); break;
+				case ReadImage2: emit(Op::ImageRead, {image, address, active}, 2u); break;
+			}
+		}
+		if (in_loop) block.AddBranch(&block);
+		return LoadFollowsStore(program);
+	};
+	EXPECT_FALSE(follows({StoreImage0, ReadImage1, LoadAddress, LoadBuffer}));
+	EXPECT_TRUE(follows({StoreImage0, ReadImage2})); // Written elsewhere, maybe the same memory.
+	EXPECT_TRUE(follows({StoreImage2, ReadImage2}));
+	EXPECT_FALSE(follows({ReadImage2, StoreImage2}));
+	EXPECT_TRUE(follows({ReadImage2, StoreImage2}, true));
+	EXPECT_FALSE(follows({StoreBuffer, ReadImage2}));
+	EXPECT_TRUE(follows({StoreBuffer, LoadAddress}));
+	EXPECT_TRUE(follows({AddBuffer, AddBuffer}));
+	EXPECT_FALSE(follows({LoadBuffer, LoadAddress, AddBuffer}));
+}
+
+// S_WQM of a compare, then the bit of the lane, as the translator writes it, with one thing changed.
+TEST(LaneMoves, StayInHalvesOnlyAsMasksOfQuads) {
+	enum class Flaw { None, OtherWord, WordUsed, LaneUsed, RowMask, Scan };
+	const auto stays = [](Flaw flaw) {
+		Program program;
+		program.stage = Libs::Graphics::ShaderType::Compute;
+		auto& block   = *program.blocks.emplace_back(
+		    program.block_storage.emplace_back(std::make_unique<Block>()).get());
+		const auto emit = [&](Op op, std::initializer_list<Value> args) {
+			return Value(&block.AppendNewInst(op, args));
+		};
+		const auto lane = emit(Op::LaneId, {});
+		const auto mask = emit(Op::Ballot, {Value(true)});
+		const auto low  = emit(Op::CompositeExtractU32x4, {mask, Value(0u)});
+		const auto high = emit(Op::CompositeExtractU32x4, {mask, Value(flaw == Flaw::OtherWord ? 2u : 1u)});
+		if (flaw == Flaw::Scan) emit(Op::FindILsb32, {low});
+		const auto wqm  = emit(Op::WqmU64, {emit(Op::CompositeConstructU64, {low, high})});
+		const auto word = emit(Op::SelectU32, {emit(Op::ULessThan32, {lane, Value(32u)}),
+		                                       emit(Op::CompositeExtractU64, {wqm, Value(0u)}),
+		                                       emit(Op::CompositeExtractU64, {wqm, Value(1u)})});
+		if (flaw == Flaw::WordUsed) emit(Op::BitCount32, {emit(Op::CompositeExtractU64, {wqm, Value(0u)})});
+		const auto bit = emit(Op::ShiftRightLogical32, {word, emit(Op::BitwiseAnd32, {lane, Value(31u)})});
+		if (flaw == Flaw::LaneUsed) emit(Op::IAdd32, {lane, bit});
+		DppMoveFlags flags {.control = 0x128u};
+		if (flaw == Flaw::RowMask) flags.row_mask = 1u;
+		block.AppendNewInst(Op::DppMoveU32, {bit, Value(true)}).SetFlags(flags);
+		return LaneMovesStayInHalves(program);
+	};
+	EXPECT_TRUE(stays(Flaw::None));
+	for (const auto flaw: {Flaw::OtherWord, Flaw::WordUsed, Flaw::LaneUsed, Flaw::RowMask, Flaw::Scan}) {
+		EXPECT_FALSE(stays(flaw)) << static_cast<int>(flaw);
+	}
+}
+
+TEST(WaveBarriers, StandBetweenAccessesOfDifferentLanes) {
+	Program program;
+	program.stage     = Libs::Graphics::ShaderType::Compute;
+	program.wave_size = 64u;
+	program.memory_info.resize(1u);
+	program.memory_info[0].kind = ResourceKind::Lds;
+	const auto add = [&]() -> Block& {
+		program.block_storage.push_back(std::make_unique<Block>());
+		program.blocks.push_back(program.block_storage.back().get());
+		return *program.blocks.back();
+	};
+	const auto store = [](Block& block, Value address) -> const Inst* {
+		return &block.AppendNewInst(Op::WriteSharedU32, {address, Value(1u), Value(true)});
+	};
+	const auto load = [](Block& block, Value address) -> const Inst* {
+		return &block.AppendNewInst(Op::LoadSharedU32, {address, Value(true)});
+	};
+	auto &entry = add(), &loop = add(), &after = add();
+	const auto lane = Value(&entry.AppendNewInst(Op::LaneId));
+	const auto slot = Value(&entry.AppendNewInst(Op::ShiftLeftLogical32, {lane, Value(2u)}));
+	const auto high = Value(&entry.AppendNewInst(Op::IAdd32, {slot, Value(256u)}));
+	// A spill, then a store and a load of the same block.
+	store(entry, slot);
+	load(entry, slot);
+	store(entry, Value(0u));
+	const auto* same_block = load(entry, Value(4u));
+	store(entry, Value(8u));
+	entry.AddBranch(&loop);
+	// The barrier for these loads comes before the loop, and spills need none.
+	load(loop, Value(8u));
+	store(loop, high);
+	load(loop, high);
+	loop.AddBranch(&loop);
+	loop.AddBranch(&after);
+	const auto* overwrites = store(after, Value(8u));
+	after.AppendNewInst(Op::Barrier);
+	load(after, Value(8u));
+	const auto barriers = FindWaveBarriers(program);
+	EXPECT_TRUE(barriers.at_end == std::unordered_set<const Block*>({&entry}));
+	EXPECT_EQ(barriers.before.size(), 3u);
+	EXPECT_TRUE(barriers.before.contains(same_block));
+	EXPECT_TRUE(barriers.before.contains(overwrites));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

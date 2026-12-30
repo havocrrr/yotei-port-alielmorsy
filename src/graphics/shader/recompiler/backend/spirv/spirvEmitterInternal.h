@@ -8,6 +8,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <array>
@@ -122,6 +123,7 @@ struct EmitterState {
 	ShaderStageInputInfo                             input_info;
 	const Profile&                                      profile;
 	bool                                            workgroup_visibility = false; // See SeesOnlyOwnWorkgroup.
+	IR::WaveBarriers                                wave_barriers; // Those the guest does without.
 	const bool drop_volatile   = EnvEnabledByDefault("KYTY_COHERENT_NO_VOLATILE");
 	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
 	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
@@ -149,6 +151,9 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Each half of a wave is a subgroup, and lanes take values from each other. A group of one row makes sure
+	// that the lanes of a subgroup follow each other as in the guest's wave.
+	bool                                             linear_halves           = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -637,6 +642,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
                              uint32_t scope);
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+void EmitWaveBarrier(EmitterState& state);
 // Whether the barrier after this atomic can order anything: with no access to memory behind it on any
 // path, there is nothing that it could keep in order.
 bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst);

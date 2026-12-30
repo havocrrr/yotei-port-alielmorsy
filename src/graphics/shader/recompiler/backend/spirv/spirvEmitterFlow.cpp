@@ -25,8 +25,8 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
 		return EmitLocalInvocationIndex(state);
 	}
-	if (state.lane_count == 2 && (kind == IR::StageInputKind::LocalInvocationId ||
-	                              kind == IR::StageInputKind::GlobalInvocationId)) {
+	if ((state.lane_count == 2 || state.linear_halves) &&
+	    (kind == IR::StageInputKind::LocalInvocationId || kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
 		uint32_t    divisor = 1;
 		for (uint32_t axis = 0; axis < component; axis++) {
@@ -754,6 +754,16 @@ void EmitBarrier(EmitterState& state) {
 	                          ConstantU32(state, memory_scope), ConstantU32(state, semantics));
 }
 
+// The group is one wave, whose threads all take the same branches.
+void EmitWaveBarrier(EmitterState& state) {
+	const auto memory = state.lds_storage_class == spv::StorageClassStorageBuffer
+	                        ? spv::MemorySemanticsUniformMemoryMask
+	                        : spv::MemorySemanticsWorkgroupMemoryMask;
+	const auto group  = ConstantU32(state, spv::ScopeWorkgroup);
+	state.builder.AddFunction(spv::OpControlBarrier, group, group,
+	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+}
+
 uint32_t EmitLaneId(EmitterState& state) {
 	return state.program.stage == ShaderType::TessellationControl
 	           ? EmitBuiltinU32(state, IR::StageInputKind::InvocationId, 0)
@@ -878,7 +888,7 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto safe_lane = valid == ConstantBool(state, true)
 	                           ? target_lane
 	                           : EmitAndConstant(state, target_lane,
-	                                             ctx.other_half != nullptr
+	                                             ctx.other_half != nullptr || state.linear_halves
 	                                                 ? 31u
 	                                                 : state.program.wave_size - 1u);
 	const auto source_active = EmitSourceLaneActive(ctx, ctx.Arg(inst, 1), safe_lane);

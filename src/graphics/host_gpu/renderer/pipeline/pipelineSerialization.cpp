@@ -83,6 +83,9 @@ ShaderBuild g_shader_build {
         [](const ShaderModule& module) {
             return ShaderRecompiler::IR::DropsOverwrittenHalves(module.info.shader_hash);
         }, // Not broken, but slow.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::IR::NeedsWaveBarriers(module.info.shader_hash);
+        }, // Contact shadows and other 1-wave LDS shaders need barriers on host threads.
     }};
 
 namespace {
