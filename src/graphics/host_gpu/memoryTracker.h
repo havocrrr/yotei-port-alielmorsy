@@ -25,6 +25,12 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t CpuWriteEpoch() const noexcept {
+		return m_cpu_write_epoch.load(std::memory_order_acquire);
+	}
+	void               BumpCpuWriteEpoch() noexcept {
+		m_cpu_write_epoch.fetch_add(1, std::memory_order_release);
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// Any thread: closes the CPU-modified pages to stores before their upload is due. Leaves out
@@ -50,6 +56,7 @@ public:
 			} else {
 				std::scoped_lock lock(manager->lock);
 				(void)manager->MarkStored(offset, bytes);
+				BumpCpuWriteEpoch();
 				on_marked(index * TRACKER_REGION_SIZE + offset, bytes);
 			}
 			remaining -= bytes;
@@ -89,9 +96,11 @@ public:
 		}
 		bool marked = lower->MarkStored(offset, first);
 		if (marked) {
+			BumpCpuWriteEpoch();
 			on_marked(vaddr, first);
 		}
 		if (upper != nullptr && upper->MarkStored(0, size - first)) [[unlikely]] {
+			BumpCpuWriteEpoch();
 			on_marked(vaddr + first, size - first);
 			marked = true;
 		}
@@ -113,6 +122,7 @@ public:
 					return false;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+				BumpCpuWriteEpoch();
 			}
 			remaining -= bytes;
 			offset = 0;
@@ -138,6 +148,7 @@ public:
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+				BumpCpuWriteEpoch();
 				return false;
 			}();
 			if (should_flush) {
@@ -241,6 +252,7 @@ private:
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;
+	std::atomic<uint64_t>                          m_cpu_write_epoch {1};
 };
 
 } // namespace Libs::Graphics

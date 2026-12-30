@@ -124,6 +124,11 @@ public:
 	[[nodiscard]] uint64_t PageTableChanges() const noexcept {
 		return m_page_table_changes.load(std::memory_order_acquire);
 	}
+	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
+	[[nodiscard]] uint64_t CpuWriteEpoch() const noexcept {
+		return m_memory_tracker.CpuWriteEpoch();
+	}
+	[[nodiscard]] bool HasInPlaceRanges() const noexcept { return m_in_place_range_count != 0; }
 	// Any thread: what FindBuffer would find without a search, or nothing. It holds while PageTableChanges
 	// stays the one read before the call.
 	[[nodiscard]] BufferId PeekBuffer(uint64_t vaddr, uint64_t size) noexcept;

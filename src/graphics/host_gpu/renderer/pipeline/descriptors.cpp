@@ -1838,6 +1838,28 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const bool written_parts_en   = WrittenPartsEnabled();
 	const int  written_parts_mode = WrittenPartsMode();
 	const bool wait_touch         = WaitLog::g_touch;
+	static const bool ro_cache_on = [] {
+		const char* v = std::getenv("KYTY_REBIND_RO_CACHE");
+		return v == nullptr || v[0] != '0';
+	}();
+	struct RoBufCacheEntry {
+		const BufferCache*       owner         = nullptr;
+		uint64_t                 gc_tick       = 0;
+		uint64_t                 table_changes = 0;
+		uint64_t                 cpu_epoch     = 0;
+		uint64_t                 address       = 0;
+		uint64_t                 size          = 0;
+		BufferId                 id {};
+		uint32_t                 buffer_offset = 0;
+		bool                     valid         = false;
+		vk::DescriptorBufferInfo info {};
+	};
+	thread_local std::array<RoBufCacheEntry, 64> ro_cache;
+	const bool     use_ro_cache  = ro_cache_on && !sync_raw && !buffer_cache.HasInPlaceRanges() &&
+	                               g_front_copies != 2;
+	const uint64_t gc_tick       = use_ro_cache ? buffer_cache.GcTick() : 0;
+	uint64_t       table_changes = use_ro_cache ? buffer_cache.PageTableChanges() : 0;
+	uint64_t       cpu_epoch     = use_ro_cache ? buffer_cache.CpuWriteEpoch() : 0;
 	auto pack_memory_offset = [&](uint32_t index, uint32_t offset) {
 		const auto dword = layout.memory_offset_dword + index / 4u;
 		const auto shift = (index % 4u) * 8u;
@@ -1886,13 +1908,45 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (wait_touch) [[unlikely]] {
 			WaitLog::t_binding = index;
 		}
+		const auto& source = prepared.buffer_sources[index];
+		if (use_ro_cache && !resource.written && !resource.formatted && source.address != 0 &&
+		    source.size != 0) {
+			auto& entry = ro_cache[(source.address >> 6u) & 63u];
+			if (entry.valid && entry.owner == &buffer_cache && entry.gc_tick == gc_tick &&
+			    entry.table_changes == table_changes && entry.cpu_epoch == cpu_epoch &&
+			    entry.address == source.address && entry.size == source.size &&
+			    entry.id == source.id) {
+				prepared.buffers[index] = entry.info;
+				buffer_offset           = entry.buffer_offset;
+				pack_memory_offset(index, buffer_offset);
+				prepared.shader_data[layout.MemorySizeDword() + index] =
+				    static_cast<uint32_t>(source.size + buffer_offset);
+				continue;
+			}
+			const auto info = NativeStorageBufferFast(
+			    buffer_cache, alignment, max_range, sync_raw, source, resource,
+			    buffer_offset, written_parts);
+			table_changes = buffer_cache.PageTableChanges();
+			cpu_epoch     = buffer_cache.CpuWriteEpoch();
+			entry = {&buffer_cache, gc_tick, table_changes, cpu_epoch, source.address, source.size,
+			         source.id, buffer_offset, true, info};
+			prepared.buffers[index] = info;
+			pack_memory_offset(index, buffer_offset);
+			prepared.shader_data[layout.MemorySizeDword() + index] =
+			    static_cast<uint32_t>(source.size + buffer_offset);
+			continue;
+		}
 		prepared.buffers[index] = NativeStorageBufferFast(
-		    buffer_cache, alignment, max_range, sync_raw, prepared.buffer_sources[index], resource,
+		    buffer_cache, alignment, max_range, sync_raw, source, resource,
 		    buffer_offset, written_parts);
+		if (use_ro_cache) {
+			table_changes = buffer_cache.PageTableChanges();
+			cpu_epoch     = buffer_cache.CpuWriteEpoch();
+		}
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
-		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+		    static_cast<uint32_t>(source.size + buffer_offset);
 	}
 	if (checked && !checked->unwritten.Empty()) [[unlikely]] {
 		auto&       unwritten = checked->unwritten;
