@@ -27,6 +27,8 @@ int GetThreadIdUnique();
 // take its core. Returns false when the host refuses.
 bool SetCurrentPriorityHighest();
 #endif
+// For latency-sensitive helper threads on Windows. Does nothing elsewhere.
+void SetCurrentPriorityAboveNormal();
 // For work the emulator can do without: guest threads get the core first. Does nothing elsewhere
 // than on Windows.
 void SetCurrentPriorityBelowNormal();

@@ -766,8 +766,8 @@ private:
 	bool                          m_names_motion_target = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
-	// The entry of the last draw.
-	std::pair<const GraphicsPipelineKey, Pipeline>*                            m_last_pipeline = nullptr;
+	// Recent draw pipeline entries (MRU at index 0).
+	std::array<std::pair<const GraphicsPipelineKey, Pipeline>*, 4>             m_recent_pipelines {};
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	// Pipelines are created when the game first needs them, see Config::PipelinesOnDemandEnabled. Needs a
 	// driver cache and a store. The modules in the store are freed then.

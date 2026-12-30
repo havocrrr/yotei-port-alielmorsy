@@ -1164,7 +1164,7 @@ struct PipelineCacheTestAccess {
 
   // The pipeline of the last draw.
   static PipelineCache::Pipeline &LastPipeline(PipelineCache &cache) {
-    return cache.m_last_pipeline->second;
+    return cache.m_recent_pipelines[0]->second;
   }
 
   struct OnDemand {

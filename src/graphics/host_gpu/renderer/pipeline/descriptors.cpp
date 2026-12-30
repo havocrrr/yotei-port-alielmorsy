@@ -1234,6 +1234,12 @@ void RenderExecutor::FetchAhead(const NotedDraw& draw) const {
 	if (!dispatch && draw.state.ps_active) {
 		stage(draw.tables.pixel, draw.pixel_stage_buffers, draw.state.ps_input_info.stage.ahead);
 	}
+	if (!dispatch && draw.state.vertex_ranges != nullptr) {
+		const auto& vbs = *draw.state.vertex_ranges;
+		for (uint32_t i = 0; i < vbs.count; ++i) {
+			if (vbs.ranges[i].begin != 0) m_context.GetBufferCache().FetchLookup(vbs.ranges[i].begin);
+		}
+	}
 	PerfDiag::GetStats().fetched_ahead.fetch_add(1, std::memory_order_relaxed);
 #endif
 }

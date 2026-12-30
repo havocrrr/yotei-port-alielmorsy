@@ -99,6 +99,7 @@ public:
 		_mm_prefetch(reinterpret_cast<const char*>(&m_page_lookups[(vaddr >> CACHING_PAGEBITS) % PAGE_LOOKUPS]),
 		             _MM_HINT_T0);
 #endif
+		m_memory_tracker.FetchCpuState(vaddr);
 	}
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is finished, and publishes the copies that landed.

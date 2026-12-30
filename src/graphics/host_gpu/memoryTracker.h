@@ -40,6 +40,15 @@ public:
 		return vaddr < TRACKER_ADDRESS_SIZE &&
 		       m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire) != nullptr;
 	}
+	void FetchCpuState(uint64_t vaddr) const noexcept {
+		if (vaddr < TRACKER_ADDRESS_SIZE) {
+			if (const auto* manager =
+			        m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_relaxed);
+			    manager != nullptr) {
+				manager->FetchCpuBits(vaddr % TRACKER_REGION_SIZE);
+			}
+		}
+	}
 	// The caller stored to pages without GPU-modified bytes past their protection.
 	void               MarkRegionAsStored(uint64_t vaddr, uint64_t size);
 	template <typename OnMarked>

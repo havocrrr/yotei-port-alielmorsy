@@ -1375,7 +1375,7 @@ void PipelineCache::RunWarmUp(std::stop_token stop) {
 	FinishBuilds();
 	m_last_pixel    = {};
 	m_recent_programs.fill({});
-	m_last_pipeline = nullptr;
+	m_recent_pipelines.fill(nullptr);
 	WarmUp(m_shader_store_path, stop);
 	if (!stop.stop_requested() && Config::BackgroundShadersEnabled()) {
 		StartRenewal();
@@ -2777,12 +2777,22 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
 		StoreBuilt();
 	}
-	if (m_last_pipeline != nullptr && m_last_pipeline->first == key) {
-		return m_last_pipeline->second;
+	for (size_t i = 0; i < m_recent_pipelines.size(); ++i) {
+		auto* entry = m_recent_pipelines[i];
+		if (entry != nullptr && entry->first == key) {
+			for (size_t j = i; j > 0; --j) {
+				m_recent_pipelines[j] = m_recent_pipelines[j - 1];
+			}
+			m_recent_pipelines[0] = entry;
+			return entry->second;
+		}
 	}
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
-	m_last_pipeline       = &*iter;
+	for (size_t j = m_recent_pipelines.size() - 1; j > 0; --j) {
+		m_recent_pipelines[j] = m_recent_pipelines[j - 1];
+	}
+	m_recent_pipelines[0] = &*iter;
 	if (!pipeline.used) [[unlikely]] {
 		NoteUse(pipeline, GraphicsPipelineKeyHash {}(key));
 	}

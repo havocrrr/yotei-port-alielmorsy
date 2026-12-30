@@ -96,6 +96,7 @@ private:
 	enum class Progress : uint32_t { Waiting, Done };
 	struct alignas(64) Slot {
 		std::atomic<Progress> progress {Progress::Waiting};
+		std::atomic<uint32_t> owner {0}; // The thread that prepares it, for LockBoost.
 		NotedDraw             draw;
 	};
 
@@ -123,6 +124,9 @@ private:
 	bool                                                m_plants_difference = false; // Tests, for the check mode.
 	// How long a thread without work looks for some before it sleeps.
 	std::chrono::microseconds                           m_spin_time;
+	uint64_t                                            m_batch_size   = 2;
+	uint64_t                                            m_worth_waking = 4;
+	int                                                 m_priority     = 1;
 	alignas(64) std::atomic<uint64_t> m_published {0};
 	alignas(64) std::atomic<uint64_t> m_claimed {0};
 	alignas(64) std::atomic<uint32_t> m_wake {0};

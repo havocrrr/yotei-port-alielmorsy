@@ -70,6 +70,10 @@ public:
 		return (Load(index / BITS_PER_WORD) & (uint64_t {1} << (index % BITS_PER_WORD))) != 0;
 	}
 
+	[[nodiscard]] const void* WordAddress(size_t index) const noexcept {
+		return &m_data[index / BITS_PER_WORD];
+	}
+
 	void Set(size_t index) {
 		const auto word = index / BITS_PER_WORD;
 		Store(word, Load(word) | (uint64_t {1} << (index % BITS_PER_WORD)));
