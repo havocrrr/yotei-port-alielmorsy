@@ -508,6 +508,78 @@ void TextureCache::TrimRetiredImages() {
 	});
 }
 
+// Ghost of Yotei 02.002.000 with water in view: the stencil plane of the depth target and a texture of
+// six levels at the same address replace each other in every frame, and the replaced ones stay
+// registered. Each watches its pages, and the 255th ends the emulator (write-watcher overflow). Until
+// that lookup is right, the stale ones go here: images that nothing has used for a few frames, that no
+// table refers to, and that have a twin of the same layout at the same address used after them. The
+// collector would free the same images, only much later.
+void TextureCache::SweepPiles(uint64_t tick) {
+	if (m_pile_addresses.empty()) [[likely]] {
+		return;
+	}
+	constexpr uint64_t PileAge = 4;
+	const auto         same    = [](const Image& a, const Image& b) {
+		return a.info.data == b.info.data && a.info.pixel_format == b.info.pixel_format &&
+		       a.info.guest_format == b.info.guest_format && a.info.type == b.info.type &&
+		       a.info.extent == b.info.extent && a.info.resources == b.info.resources &&
+		       a.info.samples == b.info.samples && a.info.tile_mode == b.info.tile_mode &&
+		       a.depth_id == b.depth_id;
+	};
+	for (const auto address: std::exchange(m_pile_addresses, {})) {
+		std::vector<ImageId> ids, stale;
+		ForEachImageWithAddress(address, [&](ImageId id, Image& image) {
+			if (image.registered) {
+				ids.push_back(id);
+			}
+		});
+		uint32_t planes = 0, in_tables = 0, bound = 0, fresh = 0, twins = 0;
+		for (const auto id: ids) {
+			const auto& image = m_slot_images[id];
+			const bool  twin  = std::ranges::any_of(ids, [&](ImageId other) {
+                return other != id && same(image, m_slot_images[other]) &&
+                       m_slot_images[other].used_tick > image.used_tick;
+            });
+			const bool table = image.heap_refs.load(std::memory_order_relaxed) != 0u;
+			const bool used  = image.binding.is_bound || image.binding.is_target;
+			const bool young = image.used_tick + PileAge > tick;
+			planes += image.depth_id ? 1 : 0;
+			in_tables += table ? 1 : 0;
+			bound += used ? 1 : 0;
+			fresh += young ? 1 : 0;
+			twins += twin ? 1 : 0;
+			if (twin && !table && !used && !young && image.stencil_ids.empty()) {
+				stale.push_back(id);
+			}
+		}
+		if (m_pile_prints++ < 40 || m_pile_prints % 200 == 0) {
+			std::string kinds;
+			std::map<std::string, uint32_t> counts;
+			for (const auto id: ids) {
+				const auto& image = m_slot_images[id];
+				counts[DescribeImage(image.info) + (image.depth_id ? " plane" : "") +
+				       (image.IsGpuModified() ? " gpu" : "") + (image.IsTracked() ? " tracked" : "")]++;
+			}
+			for (const auto& [kind, count]: counts) {
+				kinds += fmt::format(" | x{} [{}]", count, kind);
+			}
+			std::fprintf(stderr,
+			             "IMAGE_PILE at 0x%llx, frame %llu: %zu images, %u planes, %u in tables, %u bound, "
+			             "%u used in the last frames, %u with a newer twin, %zu freed%s\n",
+			             static_cast<unsigned long long>(address), static_cast<unsigned long long>(tick),
+			             ids.size(), planes, in_tables, bound, fresh, twins, stale.size(), kinds.c_str());
+		}
+		for (const auto id: stale) {
+			if (m_slot_images[id].registered) {
+				FreeImage(id);
+			}
+		}
+		if (twins != 0 && m_pile_addresses.size() < 16) {
+			m_pile_addresses.push_back(address);
+		}
+	}
+}
+
 void TextureCache::RegisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	const auto& data  = image.info.data;
@@ -522,6 +594,15 @@ void TextureCache::RegisterImage(ImageId id) {
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
+	// See SweepPiles.
+	if (const auto* first = m_image_page_table.Find(data.address >> ImagePageTable::kPageBits);
+	    first != nullptr && first->entries.size() > PileSize && m_pile_addresses.size() < 16 &&
+	    static_cast<size_t>(std::ranges::count_if(first->entries, [&](const BucketEntry& other) {
+		    return other.address == entry.address && other.size == entry.size;
+	    })) > PileSize &&
+	    std::ranges::find(m_pile_addresses, data.address) == m_pile_addresses.end()) [[unlikely]] {
+		m_pile_addresses.push_back(data.address);
+	}
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	image.used_tick  = image.listed_tick = m_gc_tick;
@@ -1356,8 +1437,23 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		const bool guest_texture = binding == BindingType::Texture &&
 		                           (!cached.IsGpuModified() || cached.IsDefinitelyCpuDirty() ||
 		                            cached.IsBufferModified());
+		// Ghost of Yotei 02.002.000, indoors: a shadow mask of one level shares its memory with an image of
+		// six, whose level 0 lies behind the smaller ones. The mask is filled through a buffer, then written.
+		// As a view of the other image it would load its level 0 from the wrong place.
+		const bool other_place = cached.IsBufferModified() && !cached.info.IsBlock() && !requested.IsBlock() &&
+		                         requested.resources.levels != cached.info.resources.levels &&
+		                         requested.mip_layout[0].offset != cached.info.mip_layout[0].offset;
+		if (other_place) [[unlikely]] {
+			static uint32_t times = 0;
+			if (times++ < 20) {
+				std::fprintf(stderr, "OTHER_PLACE at 0x%llx: [%s] is no view of [%s], binding %u\n",
+				             static_cast<unsigned long long>(requested.data.address),
+				             DescribeImage(requested).c_str(), DescribeImage(cached.info).c_str(),
+				             static_cast<uint32_t>(binding));
+			}
+		}
 		const bool compare_mips =
-		    requested.resources == cached.info.resources ||
+		    requested.resources == cached.info.resources || other_place ||
 		    (guest_texture && requested.resources.levels != cached.info.resources.levels);
 		if (requested.tile_mode != cached.info.tile_mode ||
 		    (compare_mips && !std::equal(requested.mip_layout.begin(),
@@ -1421,6 +1517,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			                                        requested.pixel_format)
 			            ? result_id
 			            : ImageId {}};
+		}
+		// The game gave the memory of a volume texture to a larger one with another shape.
+		if (requested.IsVolume()) {
+			return {merged_id};
 		}
 		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
 		     " requested=%ux%u "
@@ -3617,6 +3717,7 @@ void TextureCache::RunGarbageCollector() {
 	std::erase_if(m_meta_fills, [this](const auto& fill) { return m_gc_tick - fill.second.tick > 1; });
 	UpdateMetaFillRangeLocked();
 	TrimRetiredImages();
+	SweepPiles(tick);
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();

@@ -344,6 +344,11 @@ private:
 	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
 	void                      RetireImage(ImageId id);
 	void                      TrimRetiredImages();
+	// Frees what a lookup that replaces an image in every frame left registered.
+	void                      SweepPiles(uint64_t tick);
+	static constexpr size_t   PileSize = 12;
+	std::vector<uint64_t>     m_pile_addresses;
+	uint64_t                  m_pile_prints = 0;
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id, bool retire = false);
