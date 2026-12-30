@@ -221,7 +221,7 @@ public:
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
-	bool Flip();
+	bool Flip(bool early = false);
 	void Wait(VideoOutConfig& cfg, int index);
 	uint64_t ReadySeq() {
 		std::lock_guard lock(m_ready_mutex);
@@ -861,14 +861,14 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 					break;
 				}
 				const auto seq = m_flip_queue.ReadySeq();
-				if (!early_done && Common::GuestPause::PausedForNs() == 0 && m_flip_queue.Flip()) {
+				if (!early_done && Common::GuestPause::PausedForNs() == 0 && m_flip_queue.Flip(true)) {
 					early_done = true;
 					break;
 				}
 				if (m_flip_queue.WaitReadyUntil(seq, wake - margin)) {
 					if (!early_done && !token.stop_requested() &&
 					    Common::GuestPause::PausedForNs() == 0) {
-						early_done = m_flip_queue.Flip();
+						early_done = m_flip_queue.Flip(true);
 						if (early_done) {
 							break;
 						}
@@ -1161,7 +1161,7 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	}
 }
 
-bool FlipQueue::Flip() {
+bool FlipQueue::Flip(bool early) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
@@ -1205,7 +1205,7 @@ bool FlipQueue::Flip() {
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
-			due &= IsFlipDueLocked(*r.cfg);
+			due &= early ? (r.cfg->flip_rate == 0) : IsFlipDueLocked(*r.cfg);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
