@@ -1,0 +1,18 @@
+{
+  "name": "Ray tracing memory fix",
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "mods": [
+    {
+      "name": "More memory for ray tracing",
+      "memory": [
+        {
+          "offset": "1105B26",
+          "off": "488DB0005C1002",
+          "on": "488DB0005C100A"
+        }
+      ]
+    }
+  ]
+}

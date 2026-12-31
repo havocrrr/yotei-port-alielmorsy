@@ -1,0 +1,19 @@
+{
+  "name": "Ghost of Yotei",
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "credits": "Found by a player with version 02.002.000 of the game",
+  "mods": [
+    {
+      "name": "Lock render size at 1920x1080",
+      "memory": [
+        {
+          "offset": "DE01EC",
+          "off": "8B8B10EE3200",
+          "on": "B90F00000090"
+        }
+      ]
+    }
+  ]
+}

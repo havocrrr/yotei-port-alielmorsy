@@ -73,7 +73,7 @@ constexpr size_t   RingBytes    = size_t {32} << 20u;
 constexpr size_t   MaxPacket    = RingBytes / 8u; // Larger calls are made directly.
 constexpr size_t   Align        = 16;
 constexpr size_t   ClosureMax   = 96;   // The largest closure (static_assert in Packet::Commit).
-constexpr uint64_t PublishBytes = 4096; // Appended bytes that are published without a draw or dispatch.
+constexpr uint64_t PublishBytes = 16384; // Appended bytes that are published without a draw or dispatch.
 constexpr auto     SpinTime     = std::chrono::microseconds(1500); // How long the worker busy-waits before it sleeps.
 constexpr auto     StallWarning = std::chrono::seconds(3);
 
@@ -717,6 +717,23 @@ struct DrainHook<Tag, Why, R(VKAPI_PTR*)(A...)> {
 
 // --- Command buffer life cycle.
 
+struct PushDescCache {
+	VkCommandBuffer             buffer = VK_NULL_HANDLE;
+	VkPipelineLayout            layout = VK_NULL_HANDLE;
+	uint32_t                    count  = 0;
+	std::vector<SetWrite>       writes;
+	std::vector<DescriptorInfo> infos;
+	bool                        valid = false;
+};
+
+thread_local std::array<PushDescCache, 2> g_push_desc_cache;
+
+void InvalidatePushDescCache() noexcept {
+	for (auto& slot: g_push_desc_cache) {
+		slot.valid = false;
+	}
+}
+
 VkResult VKAPI_PTR Hook_vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCommandBufferBeginInfo* info) {
 	if (IsRouted(buffer)) {
 		// The buffer was routed before it was begun (the worker owns the pool while it records the previous buffers): the
@@ -726,13 +743,16 @@ VkResult VKAPI_PTR Hook_vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCom
 			Packet                         packet(0);
 			packet.Commit([=] {
 				const VkResult result = g_real.vkBeginCommandBuffer(buffer, &copy);
+				InvalidatePushDescCache();
 				EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
 			});
 			return VK_SUCCESS;
 		}
 		g_recorder->Drain(Reason::Fallback);
 	}
-	return g_real.vkBeginCommandBuffer(buffer, info);
+	const VkResult result = g_real.vkBeginCommandBuffer(buffer, info);
+	InvalidatePushDescCache();
+	return result;
 }
 
 // Commands recorded after the end (invalid for Vulkan anyway) are not routed. The end is a packet (the worker ends the
@@ -1612,15 +1632,47 @@ bool BuildAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBi
 	               native_buffer = static_cast<VkCommandBuffer>(buffer),
 	               native_layout = static_cast<VkPipelineLayout>(layout),
 	               native_set    = static_cast<VkDescriptorSet>(set),
-	               native_point  = static_cast<VkPipelineBindPoint>(point), count, copies,
+	               native_point  = static_cast<VkPipelineBindPoint>(point), count, info_count, copies,
 	               infos         = static_cast<const DescriptorInfo*>(infos)] {
+		static const bool dedup_push = [] {
+			const char* env = std::getenv("KYTY_DEDUP_PUSH_DESC");
+			return env == nullptr || env[0] != '0';
+		}();
+		const size_t slot = native_point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1u : 0u;
+		auto&        last = g_push_desc_cache[slot];
 		std::array<VkWriteDescriptorSet, MaxSetWrites> built; // Only the first `count` are used.
 		ExpandWrites(native_set, copies, count, infos, built.data());
 		if (native_set == VK_NULL_HANDLE) {
+			if (dedup_push && last.valid && last.buffer == native_buffer &&
+			    last.layout == native_layout && last.count == count &&
+			    last.infos.size() == info_count) {
+				std::array<VkWriteDescriptorSet, MaxSetWrites> prev_built;
+				ExpandWrites(VK_NULL_HANDLE, last.writes.data(), count, last.infos.data(),
+				             prev_built.data());
+				bool same = true;
+				for (uint32_t i = 0; i < count; ++i) {
+					if (!SameWrite(built[i], prev_built[i])) {
+						same = false;
+						break;
+					}
+				}
+				if (same) {
+					return;
+				}
+			}
 			g_real.vkCmdPushDescriptorSetKHR(native_buffer, native_point, native_layout, 0, count,
 			                                 built.data());
+			if (dedup_push) {
+				last.buffer = native_buffer;
+				last.layout = native_layout;
+				last.count  = count;
+				last.writes.assign(copies, copies + count);
+				last.infos.assign(infos, infos + info_count);
+				last.valid  = true;
+			}
 			return;
 		}
+		last.valid = false;
 		VULKAN_HPP_DEFAULT_DISPATCHER.vkUpdateDescriptorSets(native_device, count, built.data(), 0, nullptr);
 		g_real.vkCmdBindDescriptorSets(native_buffer, native_point, native_layout, 0, 1, &native_set, 0,
 		                               nullptr);

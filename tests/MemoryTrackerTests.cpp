@@ -1117,6 +1117,48 @@ void TestQueriesSkipRegionLock() {
         "dirty queries or a clean read-only upload waited for the region lock");
 }
 
+// A region that another thread has locked is passed over, named and still dirty. The others are done.
+void TestBusyRegionsArePassedOver() {
+  constexpr auto region_size = Libs::Graphics::TRACKER_REGION_SIZE;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = AllocateFixedGuestRange(region_size * 2, 0);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto boundary = address + region_size;
+  const auto first = boundary - 2 * page_size;
+  Check(tracker.IsRegionCpuModified(address, region_size * 2), "new pages are not dirty");
+  Ranges done, busy;
+  const auto pass = [&] {
+    done.clear();
+    busy.clear();
+    tracker.ForEachFreeUploadRange(
+        first, 3 * page_size, [&](uint64_t start, uint64_t size) noexcept { done.emplace_back(start, size); },
+        [&](uint64_t start, uint64_t size) { busy.emplace_back(start, size); });
+  };
+  bool dirty = false, open = false;
+  // The upload keeps the first region locked.
+  const bool passed = RunDuringParkedUpload(tracker, address, [&] {
+    pass();
+    dirty = tracker.IsRegionCpuModified(first, 2 * page_size);
+    open = IsWritable(reinterpret_cast<void *>(first));
+  });
+  Check(passed && done == Ranges{{boundary, page_size}} && busy == Ranges{{first, 2 * page_size}},
+        "a busy region was waited for, or not passed over exactly");
+  Check(dirty && open && !tracker.IsRegionCpuModified(boundary, page_size) &&
+            !IsWritable(reinterpret_cast<void *>(boundary)),
+        "a busy region lost its dirty pages, or a free one was not closed");
+  pass();
+  Check(done == Ranges{{first, 2 * page_size}} && busy.empty() && !IsWritable(reinterpret_cast<void *>(first)),
+        "a region was not done once it was free");
+  pass();
+  Check(done.empty() && busy.empty(), "clean pages were uploaded again");
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  tracker.MarkRegionAsCpuModified(address, region_size * 2);
+  Release(memory);
+}
+
 void TestDownloadDoesNotSerializeDisjointRegion() {
   constexpr auto region_size = Libs::Graphics::TRACKER_REGION_SIZE;
   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
@@ -2448,6 +2490,7 @@ int main(int argc, char **argv) {
   TestConcurrentColdUploads();
   TestUploadDoesNotSerializeDisjointRegion();
   TestQueriesSkipRegionLock();
+  TestBusyRegionsArePassedOver();
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();

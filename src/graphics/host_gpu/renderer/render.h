@@ -236,6 +236,7 @@ public:
 			FlushCompute(cause);
 		}
 		m_synced       = false;
+		m_all_synced   = false;
 		m_bda_followed = true;
 		m_touched      = true;
 		return m_buffer;
@@ -243,11 +244,13 @@ public:
 	// Handle for copies outside a pass, after one barrier that makes everything before it visible to
 	// everything after it, in place of that of the pending dispatches. The caller ends its copies with a
 	// barrier that makes them visible to everything too, so the next writer needs none.
-	[[nodiscard]] vk::CommandBuffer SyncAll(PerfDiag::ComputeBarrier cause) const;
+	[[nodiscard]] vk::CommandBuffer SyncAll(PerfDiag::ComputeBarrier cause,
+	                                        bool after_syncs_all = false) const;
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
 	// against earlier dispatches or bring their own.
 	[[nodiscard]] vk::CommandBuffer Native() const noexcept {
-		m_touched = true;
+		m_all_synced = false;
+		m_touched    = true;
 		return m_buffer;
 	}
 	// Around the dispatch commands. Consecutive dispatches that need no order share one barrier; a
@@ -306,6 +309,8 @@ private:
 	mutable bool          m_compute_writes  = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
+	// True only immediately after a full eAllCommands->eAllCommands barrier with no intervening work.
+	mutable bool          m_all_synced      = false;
 	// Whether anything was recorded since the scheduler began the buffer.
 	mutable bool          m_touched         = false;
 	static constexpr uint64_t NoWindow      = UINT64_MAX;
@@ -503,7 +508,11 @@ private:
 	void                      BindRenderTarget(ImageId id);
 	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
 	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
-	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask);
+	// Whether the next draw with buffer's current registers ends the open render pass and begins
+	// another. Returns false when no pass is open, targets are unknown, or only non-attachment state changed.
+	[[nodiscard]] bool        ChangesPass(const CommandBuffer& buffer,
+	                                      const NotedDraw*     noted = nullptr) const noexcept;
+	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps);
 	// Whether an indirect draw can be left out: the host can read its records, none has vertices and
 	// instances, and all that recording it would do besides was done for the last draw.
 	[[nodiscard]] bool        DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
@@ -557,6 +566,8 @@ private:
 		bool                                                       known       = false;
 		uint32_t                                                   mrt_mask    = 0;
 		uint32_t                                                   target_mask = 0;
+		uint32_t                                                   shader_mask = 0;
+		bool                                                       had_ps      = false;
 		std::array<HW::RenderTarget, RENDER_COLOR_ATTACHMENTS_MAX> colors;
 		HW::DepthRenderTarget                                      depth;
 		HW::RenderControl                                          render_control;

@@ -48,6 +48,22 @@ constexpr bool CutsParentWalks(uint64_t shader_hash) {
 	       shader_hash == 0xd43528010570ce1bull;
 }
 
+// Where the shaders that rotate the nodes of one level of those trees read how many nodes are in their list.
+// A lane below that number takes a node from the list, and the others are done. NVIDIA's RTX 50 cards run
+// the others too, on the node of their own that they still hold. It is on the wrong level, and can become
+// its own ancestor. So from here on they hold UnlistedNode.
+constexpr uint32_t ListedNodesPc(uint64_t shader_hash) {
+	switch (shader_hash) {
+		case 0xcbe672c242463bc8ull: return 264;
+		case 0xf0e29b98215b1f52ull: return 528;
+		default: return UINT32_MAX;
+	}
+}
+
+// Past the end of every buffer of nodes, also times their 64 bytes. It reads as a node without children,
+// for which the shaders only store one word at the same index, and that is dropped.
+constexpr uint32_t UnlistedNode = 0x00ffffff;
+
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
                              const TranslateOptions& options);
 

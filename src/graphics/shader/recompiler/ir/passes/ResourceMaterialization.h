@@ -80,8 +80,10 @@ inline FullSelectorStats g_full_selector;
 inline std::array<uint64_t, 3> g_full_selector_shaders {0xb3d44f44c92a0005ull, 0x12c40decbd5c454cull,
                                                         0x38d50151933e3321ull};
 // These select a row of a table instead of a key of few bits, see KYTY_FULL_ROWS.
-inline std::array<uint64_t, 4> g_full_row_shaders {0x0423b08f1295468bull, 0x1a9daa944616ca81ull,
-                                                   0x3fa6eac263262a6aull, 0x7c32a755aa5f7c52ull};
+// The last four are the 02.002.000 equivalents (196-byte record tables).
+inline std::array<uint64_t, 8> g_full_row_shaders {
+    0x0423b08f1295468bull, 0x1a9daa944616ca81ull, 0x3fa6eac263262a6aull, 0x7c32a755aa5f7c52ull,
+    0x7a253cf2c56b49b3ull, 0xf89b19b5122db728ull, 0x7625f1d7ac25d65eull, 0xe7edf7dd7a129b2bull};
 extern int                     g_full_row_mode;
 
 // What offering all rows gains and costs, for each of those shaders. Counts since the last print.
@@ -95,7 +97,7 @@ struct FullRowStats {
 	};
 	std::array<Range, 32> ranges;
 };
-inline std::array<FullRowStats, 4> g_full_rows;
+inline std::array<FullRowStats, g_full_row_shaders.size()> g_full_rows;
 // None for other shaders.
 FullRowStats* FullRows(uint64_t shader);
 // Counts a CPU fault on data of the GPU if a row was offered for writing there, selected or not. Any thread.

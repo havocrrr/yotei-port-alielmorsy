@@ -98,8 +98,18 @@ void CommandBuffer::FlushCompute(PerfDiag::ComputeBarrier cause) const {
 	EndComputeGroup(cause);
 }
 
-vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause) const {
+vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause,
+                                         bool after_syncs_all) const {
 	EXIT_IF(m_rendering);
+	static const bool dedup_syncall = [] {
+		const char* v = std::getenv("KYTY_DEDUP_SYNCALL");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (dedup_syncall && m_all_synced && !m_compute_pending) {
+		m_all_synced = after_syncs_all;
+		m_touched    = true;
+		return m_buffer;
+	}
 	const vk::MemoryBarrier barrier {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
@@ -111,6 +121,7 @@ vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause) const {
 		PerfDiag::GetStats().compute_joint_barriers.fetch_add(1, std::memory_order_relaxed);
 	}
 	m_synced       = true;
+	m_all_synced   = after_syncs_all;
 	m_bda_followed = true;
 	m_touched      = true;
 	return m_buffer;
@@ -194,6 +205,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		}
 	}
 	if (overlapped) [[likely]] {
+		m_all_synced = false;
 		count(stats.compute_overlaps);
 		// shortcut: one in 128 counts for all, as the number is only printed; count all to tell
 		// single dispatches apart.
@@ -222,6 +234,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		count(stats.compute_write_barriers);
 		m_synced = true;
 	}
+	m_all_synced = false;
 }
 
 void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
@@ -230,6 +243,7 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
 	m_compute_writes |= writes_memory;
 	// The deferred barrier's source is the compute stage, not the argument read.
 	m_synced &= !indirect;
+	m_all_synced = false;
 	if (access == nullptr) {
 		FlushCompute(PerfDiag::ComputeBarrier::Alone);
 	} else {
@@ -317,6 +331,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
 	m_render_state.depth_stencil_attachment.stencil_clear = false;
 	m_rendering                                           = true;
+	m_all_synced                                          = false;
 	m_pass                                                = ++s_passes;
 }
 

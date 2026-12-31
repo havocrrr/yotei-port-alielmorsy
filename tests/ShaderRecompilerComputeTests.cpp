@@ -755,7 +755,7 @@ struct RenderExecutorTestAccess {
   // Makes these the targets of the last draw.
   static void RememberTargets(RenderExecutor &executor, const HW::Context &registers,
                               const RenderColorInfo &color, const RenderDepthInfo &depth) {
-    executor.RememberTargets(registers, 1u);
+    executor.RememberTargets(registers, 1u, true);
     executor.m_targets.colors[0] = color;
     executor.m_targets.color_count = 1;
     executor.m_targets.depth = depth;
@@ -1164,7 +1164,7 @@ struct PipelineCacheTestAccess {
 
   // The pipeline of the last draw.
   static PipelineCache::Pipeline &LastPipeline(PipelineCache &cache) {
-    return cache.m_last_pipeline->second;
+    return cache.m_recent_pipelines[0]->second;
   }
 
   struct OnDemand {
@@ -18645,6 +18645,114 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
             "allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // PPSA26344 gives the memory of a 256x256 target with six levels to an array of twelve layers
+  // without mips. The array is the larger one and still does not hold the target.
+  void CheckArrayOverMipChain() {
+    constexpr const char *name = "ArrayOverMipChain";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t allocation_size = 0x1000000;
+    constexpr uint32_t pattern = 0x3f000000u;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x200000, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x200000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed mapping failed");
+    std::fill_n(static_cast<uint32_t *>(mapped), allocation_size / 4, pattern);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.MapMemory(base, allocation_size);
+    auto &cache = context.GetTextureCache();
+    const auto make = [&](BindingType type, uint32_t levels, uint32_t layers) {
+      auto desc = MakeLinearDesc(base, 0, vk::Format::eR32G32B32A32Sfloat,
+          Prospero::BufferFormat::k32_32_32_32Float, Prospero::ImageType::kColor2D,
+          {256, 256, 1}, layers, 16, 1);
+      desc.type = type;
+      desc.info.resources.levels = levels;
+      desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+      desc.info.pitch = 0;
+      desc.info.UpdateSize();
+      if (type == BindingType::RenderTarget) {
+        desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      }
+      return desc;
+    };
+    Require(name, "sizes of the crash",
+            make(BindingType::RenderTarget, 6, 1).info.data.size == 0x160000 &&
+                make(BindingType::Texture, 1, 12).info.data.size == 0xc00000,
+            "the layouts are not the ones the game used");
+    const std::array<uint32_t, 4> value{0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+    const auto write_target = [&] {
+      auto desc = make(BindingType::RenderTarget, 6, 1);
+      const auto id = cache.FindImage(desc);
+      (void)cache.FindRenderTarget(id, desc);
+      vk::ClearValue clear{};
+      std::copy(value.begin(), value.end(), clear.color.uint32.begin());
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+      return id;
+    };
+    const auto sample_array = [&] {
+      auto desc = make(BindingType::Texture, 1, 12);
+      const auto id = cache.FindImage(desc);
+      (void)cache.FindTexture(id, desc);
+      return id;
+    };
+    const auto serials = [] { return Libs::Graphics::Image::serials.load(); };
+
+    // A target that went unused is dropped.
+    (void)write_target();
+    TextureCacheTestAccess::SkipFrames(cache, 17);
+    (void)sample_array();
+    const auto after_array = serials();
+    const auto target = write_target();
+    Require(name, "unused target dropped", serials() == after_array + 1,
+            "the unused target was kept beside the array");
+
+    // A target in use stays beside the array, and neither is made again.
+    const auto array = sample_array();
+    Require(name, "new array",
+            array != target && cache.GetImage(array).info.resources == ImageSubresources{1, 12},
+            "the lookup of the array returned the target");
+    Require(name, "array contents",
+            ReadCachedTexel(name, context, array, {}, {1, 1, 1}, 11) ==
+                std::vector<u32>(4, pattern),
+            "the array did not load from guest memory");
+    const auto created = serials();
+    auto desc = make(BindingType::RenderTarget, 6, 1);
+    Require(name, "target kept", cache.FindImage(desc) == target &&
+                ReadCachedTexel(name, context, target) ==
+                    std::vector<u32>(value.begin(), value.end()),
+            "the target lost its contents to the array");
+    Require(name, "both kept", sample_array() == array && serials() == created,
+            "alternating lookups made another image");
+
+    context.UnmapMemory(base, allocation_size);
+    scheduler.Finish();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckImageFlips() {
@@ -71103,6 +71211,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
+    vulkan.CheckArrayOverMipChain();
     vulkan.CheckImageFlips();
     vulkan.CheckTextureLevelsFile();
     vulkan.CheckFirstBlocks();
@@ -71560,6 +71669,7 @@ int main(int argc, char **argv) {
   vulkan.CheckLargeSparseImageUpload();
   vulkan.CheckHtileClearOrders();
   vulkan.CheckUnifiedTextureCacheFlow();
+  vulkan.CheckArrayOverMipChain();
   vulkan.CheckImageFlips();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();

@@ -548,24 +548,35 @@ void GpuTimer::Collect() {
 	     m_oldest = (m_oldest + 1) % Blocks) {
 		auto& block = m_blocks[m_oldest];
 		times.resize(block.spans.size() * 2);
-		const auto read = [&](uint32_t query, uint32_t count) {
-			RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-			                         m_pool, m_oldest * m_spans * 2 + query, count,
-			                         count * sizeof(uint64_t), &times[query], sizeof(uint64_t),
-			                         vk::QueryResultFlagBits::e64),
-			                     "read GPU timestamps");
+		const auto read = [&](uint32_t query, uint32_t count) -> bool {
+			const auto result = m_scheduler.Graphics().device.getQueryPoolResults(
+			    m_pool, m_oldest * m_spans * 2 + query, count, count * sizeof(uint64_t),
+			    &times[query], sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+			if (result == vk::Result::eNotReady) {
+				return false;
+			}
+			RequireVulkanSuccess(result, "read GPU timestamps");
+			return true;
 		};
 		if (GroupsEnabled()) [[unlikely]] {
 			// The end queries of groups are never written.
-			read(0, 2);
+			if (!read(0, 2)) {
+				return;
+			}
 			constexpr uint32_t BuffersPerList = 400; // About five frames, at every tenth statistics.
 			if (m_prints % 10 == 9 && m_listed < BuffersPerList) {
+				for (uint32_t i = 2; i < times.size(); i += 2) {
+					if (!read(i, 1)) {
+						return;
+					}
+				}
 				m_listed++;
-				for (uint32_t i = 2; i < times.size(); i += 2) read(i, 1);
 				ListGroups(block, times);
 			}
 		} else {
-			read(0, static_cast<uint32_t>(times.size()));
+			if (!read(0, static_cast<uint32_t>(times.size()))) {
+				return;
+			}
 		}
 		const auto idle_since = m_last_end;
 		// A submission can start before the last one ends, so count the overlap once.
@@ -679,14 +690,19 @@ void GpuTimer::CollectAsync(const Block& block, uint64_t begin, uint64_t end, ui
 		return;
 	}
 	std::array<uint64_t, 2> times {};
-	RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-	                         m_async_pool, m_async_oldest * 2, 2, sizeof(times), times.data(),
-	                         sizeof(uint64_t), vk::QueryResultFlagBits::e64),
-	                     "read GPU timestamps");
+	const auto              result = m_scheduler.Graphics().device.getQueryPoolResults(
+        m_async_pool, m_async_oldest * 2, 2, sizeof(times), times.data(), sizeof(uint64_t),
+        vk::QueryResultFlagBits::e64);
+	if (result == vk::Result::eNotReady) {
+		return;
+	}
+	RequireVulkanSuccess(result, "read GPU timestamps");
 	const auto after = std::max(end, m_async_spans.empty() ? 0 : m_async_spans.back().second);
-	m_async_busy += times[1] - times[0];
+	m_async_busy += times[1] > times[0] ? times[1] - times[0] : 0;
 	m_async_change += times[0] > after ? times[0] - after : 0;
-	m_async_spans.emplace_back(times[0], times[1]);
+	if (times[1] >= times[0]) {
+		m_async_spans.emplace_back(times[0], times[1]);
+	}
 	m_async_ticks[m_async_oldest] = 0;
 	m_async_oldest                = (m_async_oldest + 1) % AsyncBlocks;
 }
@@ -907,6 +923,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushFrame() {
+	m_pass_change_submits = 0;
 	const auto tick = Submit();
 	m_command_pool.AdvanceFrameSlot(tick);
 	if (m_async_pool != nullptr) {
@@ -941,11 +958,17 @@ bool CommandScheduler::HoldsWork() {
 	return waits(m_pending_operations) || waits(m_priority_operations);
 }
 
-void CommandScheduler::CountWork() {
-	constexpr uint32_t WorkPerCheck = 16;
+void CommandScheduler::CountWork(bool pass_change) {
+	static const uint32_t WorkPerCheck = [] {
+		const char* env = std::getenv("KYTY_EARLY_SUBMIT_WORK");
+		if (env == nullptr || env[0] == '\0') {
+			return 16u;
+		}
+		return static_cast<uint32_t>(std::clamp(std::atoi(env), 1, 1024));
+	}();
 	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
 	// costs only time, for which more has to be recorded first.
-	constexpr uint32_t WorkInPass = 32;
+	const uint32_t WorkInPass = std::max<uint32_t>(32u, WorkPerCheck);
 	const bool in_passes = g_submit_in_pass == 1 || (g_submit_in_pass == 3 && m_trial_cuts);
 	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
 	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
@@ -964,14 +987,24 @@ void CommandScheduler::CountWork() {
 		m_work       = 0;
 		m_work_check = WorkPerCheck;
 	}
-	const bool in_pass = m_command.OpenPass() != 0;
-	if (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass))) {
-		const auto before = ahead && m_work_tick > 2 && m_work >= WorkInPass ? 2u : 1u;
+	const bool in_pass        = m_command.OpenPass() != 0;
+	const bool between_passes = in_pass && pass_change && g_submit_between_passes &&
+	                            m_pass_change_submits < s_max_pass_change_submits &&
+	                            m_work >= 16u;
+	if (between_passes ||
+	    (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass)))) {
+		const auto before =
+		    ahead && m_work_tick > 2 && (between_passes || m_work >= WorkInPass) ? 2u : 1u;
 		// While dispatches are recorded for the compute queue, that one counts too.
 		if (m_async_open ? IsFree(m_work_tick - before) : IsGraphicsDone(m_work_tick - before)) {
 			auto& stats = PerfDiag::GetStats();
 			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
-			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
+			stats.pass_submits.fetch_add(in_pass && !between_passes ? 1 : 0,
+			                             std::memory_order_relaxed);
+			if (between_passes) {
+				m_pass_change_submits++;
+				stats.submits_between_passes.fetch_add(1, std::memory_order_relaxed);
+			}
 			const auto draw_tick = DrawTick();
 			const auto bda_tick  = BdaTick();
 			const bool bda_known = m_command.m_bda_tick == draw_tick;
@@ -980,7 +1013,7 @@ void CommandScheduler::CountWork() {
 			m_work_tick = CurrentTick();
 			m_idle_from = bda_tick;
 			m_idle_tick = m_work_tick;
-			if (in_pass) {
+			if (in_pass && !between_passes) {
 				m_cut_from = draw_tick;
 				m_cut_tick = m_work_tick;
 			}
@@ -991,9 +1024,11 @@ void CommandScheduler::CountWork() {
 					m_command.m_bda_followed = followed;
 				}
 			}
-			m_work      = 0;
+			m_work = 0;
 		}
-		m_work_check = m_work + WorkPerCheck;
+		if (!between_passes) {
+			m_work_check = m_work + WorkPerCheck;
+		}
 	}
 	// After the submission above: this draw or dispatch goes into the next one.
 	if (WaitLog::g_enabled) [[unlikely]] {
@@ -1003,6 +1038,7 @@ void CommandScheduler::CountWork() {
 }
 
 void CommandScheduler::EndTrialFrame() {
+	m_pass_change_submits = 0;
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
 	}
@@ -1022,7 +1058,10 @@ void CommandScheduler::SubmitRecorded() {
 	// KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is ahead of it; CountWork submits it
 	// once the GPU gets there. In a heavy place of Ghost of Yotei that left 55 of 370 per frame, but the
 	// waits for the results got longer and the frames no shorter, so it is off.
-	static const bool fewer = ReadSchedulerEnvFlag("KYTY_FEWER_HOT_SUBMITS");
+	static const bool fewer = [] {
+		const char* env = std::getenv("KYTY_FEWER_HOT_SUBMITS");
+		return env == nullptr || env[0] != '0';
+	}();
 	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork &&
 	    (!fewer || m_work_tick < 2 || IsFree(m_work_tick - 2))) {
 		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);

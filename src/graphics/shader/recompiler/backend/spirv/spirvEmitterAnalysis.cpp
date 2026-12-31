@@ -160,6 +160,11 @@ ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageR
 }
 } // namespace
 
+bool IsNonUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value) {
+	return ctx.state.thread_values.contains(value.Resolve().TryInstruction()) ||
+	       !IsProvablyUniformDescriptorKey(ctx, value);
+}
+
 bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int depth) {
 	static const bool enabled = [] {
 		const char* env = std::getenv("KYTY_UNIFORM_DESCRIPTORS");

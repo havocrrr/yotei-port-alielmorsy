@@ -202,6 +202,7 @@ endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
+option(KYTY_NATIVE_ARCH "Tune the build for this machine's CPU (-march=native); the result may not run on other CPUs (clang-cl only)" OFF)
 option(KYTY_ENABLE_LTO "Optimize the emulator across source files (ThinLTO, clang-cl only)" OFF)
 option(KYTY_PGO_GENERATE "Build an emulator that writes its profile to _Profile, every 30 s and at the end (clang-cl only)" OFF)
 set(KYTY_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/yotei_launcher/src/launcher.ico" CACHE FILEPATH "Icon of kyty_emulator.exe and the launcher, a .ico or a square .png; empty for none (Windows only)")
@@ -681,13 +682,15 @@ target_include_directories(movrel_pruning_tests PRIVATE ${inc_headers})
 
 add_executable(wave_halves_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/WaveHalvesTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Block.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Program.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Type.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Value.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/WaveHalves.cpp"
 )
-target_link_libraries(wave_halves_tests common kyty_test_gtest)
+target_link_libraries(wave_halves_tests common kyty_test_gtest xbyak::xbyak)
 target_include_directories(wave_halves_tests PRIVATE ${inc_headers})
 
 add_executable(active_value_forwarding_tests EXCLUDE_FROM_ALL

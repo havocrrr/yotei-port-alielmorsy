@@ -60,6 +60,7 @@ namespace Yotei
         readonly Dictionary<string, bool> mouseLook = new Dictionary<string, bool>();
         JsonObject config = new(); // as last read or written, with the keys nobody here knows
         DateTime seen;             // when that was, by the file's own time
+        long seenLength = -1;      // NTFS timestamps can stay equal across back-to-back writes
 
         public static string Full(string path) => path == "" ? "" : Path.GetFullPath(path, Root);
         /// Inside the folder without its place on the disk, so that it can be moved.
@@ -70,17 +71,27 @@ namespace Yotei
         }
 
         /// Somebody else wrote config.json since it was read or written here.
-        public bool Edited => File.GetLastWriteTimeUtc(ConfigFile) != seen;
+        public bool Edited
+        {
+            get
+            {
+                var file = new FileInfo(ConfigFile);
+                return !file.Exists ? seenLength >= 0 : file.LastWriteTimeUtc != seen || file.Length != seenLength;
+            }
+        }
 
         bool ReadConfig(out bool broken)
         {
             broken = false;
-            var time = File.GetLastWriteTimeUtc(ConfigFile);
+            var info = new FileInfo(ConfigFile);
+            var time = info.LastWriteTimeUtc;
+            var length = info.Length;
             using var file = new StreamReader(new FileStream(ConfigFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
             if (Config.Parse(file.ReadToEnd()) is { } read) config = read;
             // Keep it for a look.
             else { File.Copy(ConfigFile, ConfigFile + ".broken", true); broken = true; }
             seen = time;
+            seenLength = length;
             return !broken;
         }
 
@@ -120,7 +131,9 @@ namespace Yotei
             Put(PatchFile, Config.Text(Patches.Combine(s, info.Patches, info.PatchVersion).Patch));
             Put(ConfigFile, Config.Text(next));
             config = next;
-            seen = File.GetLastWriteTimeUtc(ConfigFile);
+            var fileInfo = new FileInfo(ConfigFile);
+            seen = fileInfo.LastWriteTimeUtc;
+            seenLength = fileInfo.Length;
         }
         // Never leaves half a file.
         static void Put(string file, string text)
@@ -249,17 +262,34 @@ namespace Yotei
         struct MemoryStatus { public int size, load; public ulong total, free, totalPage, freePage, totalVirtual, freeVirtual, extended; }
         [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
 
+        static ulong ReadVramBytes(object? raw) => raw switch
+        {
+            long v when v > 0 => (ulong)v,
+            ulong v => v,
+            int v when v > 0 => (ulong)v,
+            uint v => v,
+            byte[] b when b.Length >= 8 => BitConverter.ToUInt64(b, 0),
+            byte[] b when b.Length >= 4 => BitConverter.ToUInt32(b, 0),
+            _ => 0,
+        };
+
         static Pc FindPc(string[] gpus)
         {
             var memory = new MemoryStatus { size = Marshal.SizeOf<MemoryStatus>() };
             GlobalMemoryStatusEx(ref memory);
             // The card with the most memory of its own is the one the game should use.
             var best = "";
-            long vram = 0;
+            ulong vram = 0;
             using (var cards = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
                 foreach (var name in cards?.GetSubKeyNames().Where(n => n.StartsWith('0')) ?? [])
                     using (var card = cards!.OpenSubKey(name))
-                        if (card?.GetValue("DriverDesc") is string text && gpus.Contains(text) && card.GetValue("HardwareInformation.qwMemorySize") is long size && size > vram) { best = text; vram = size; }
+                        if (card?.GetValue("DriverDesc") is string text &&
+                            gpus.Contains(text.Trim(), StringComparer.OrdinalIgnoreCase))
+                        {
+                            var size = ReadVramBytes(card.GetValue("HardwareInformation.qwMemorySize"));
+                            if (size == 0) size = ReadVramBytes(card.GetValue("HardwareInformation.MemorySize"));
+                            if (size > vram) { best = text.Trim(); vram = size; }
+                        }
             var cpu = Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", "") as string ?? "";
             return new(best != "" ? best : gpus.FirstOrDefault() ?? "", cpu.Trim(), (int)Math.Round(vram / 1073741824.0), (int)Math.Round(memory.total / 1073741824.0));
         }

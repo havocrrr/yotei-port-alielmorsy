@@ -9,6 +9,7 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -50,6 +51,38 @@ bool Fail(std::string* error, std::string message) {
 	return false;
 }
 
+bool HexNibble(char c, uint8_t* out) {
+	if (c >= '0' && c <= '9') {
+		*out = static_cast<uint8_t>(c - '0');
+		return true;
+	}
+	if (c >= 'a' && c <= 'f') {
+		*out = static_cast<uint8_t>(c - 'a' + 10);
+		return true;
+	}
+	if (c >= 'A' && c <= 'F') {
+		*out = static_cast<uint8_t>(c - 'A' + 10);
+		return true;
+	}
+	return false;
+}
+
+bool ParseHexUint64(std::string_view text, uint64_t* value) {
+	if (text.starts_with("0x") || text.starts_with("0X")) {
+		text.remove_prefix(2);
+	}
+	if (text.empty()) {
+		return false;
+	}
+	uint64_t parsed = 0;
+	const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed, 16);
+	if (ec != std::errc {} || ptr != text.data() + text.size()) {
+		return false;
+	}
+	*value = parsed;
+	return true;
+}
+
 bool ParseBytes(const std::string& text, std::vector<uint8_t>* bytes) {
 	if (text.empty() || (text.size() % 2) != 0) {
 		return false;
@@ -57,7 +90,13 @@ bool ParseBytes(const std::string& text, std::vector<uint8_t>* bytes) {
 
 	bytes->resize(text.size() / 2);
 	for (size_t index = 0; index < bytes->size(); index++) {
-		(*bytes)[index] = static_cast<uint8_t>(std::stoul(text.substr(index * 2, 2), nullptr, 16));
+		uint8_t high = 0;
+		uint8_t low  = 0;
+		if (!HexNibble(text[index * 2], &high) || !HexNibble(text[index * 2 + 1], &low)) {
+			bytes->clear();
+			return false;
+		}
+		(*bytes)[index] = static_cast<uint8_t>((high << 4) | low);
 	}
 	return true;
 }
@@ -70,7 +109,8 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 
 	const auto root = Json::parse(file, nullptr, false);
 	if (!root.is_object() || !root.contains("id") || !root.contains("version") ||
-	    !root.contains("process") || !root.contains("mods")) {
+	    !root.contains("process") || !root.contains("mods") || !root["id"].is_string() ||
+	    !root["version"].is_string() || !root["process"].is_string() || !root["mods"].is_array()) {
 		return Fail(error, "expected a GoldHEN-style mods JSON file");
 	}
 	plan->title_id = root["id"].get<std::string>();
@@ -78,15 +118,30 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	plan->process  = root["process"].get<std::string>();
 
 	for (const auto& mod: root["mods"]) {
+		if (!mod.is_object()) {
+			return Fail(error, "invalid mod entry");
+		}
+		if (mod.contains("enabled") && !mod["enabled"].is_boolean()) {
+			return Fail(error, "invalid mod enabled flag");
+		}
 		if (!mod.value("enabled", true)) {
 			continue;
+		}
+		if (!mod.contains("name") || !mod["name"].is_string() || !mod.contains("memory") ||
+		    !mod["memory"].is_array()) {
+			return Fail(error, "invalid mod entry fields");
 		}
 		const auto name = mod["name"].get<std::string>();
 		plan->mod_names.push_back(name);
 		for (const auto& entry: mod["memory"]) {
+			if (!entry.is_object() || !entry.contains("offset") || !entry["offset"].is_string() ||
+			    !entry.contains("off") || !entry["off"].is_string() || !entry.contains("on") ||
+			    !entry["on"].is_string()) {
+				return Fail(error, "invalid mod memory entry");
+			}
 			Write write;
-			write.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
-			if (!ParseBytes(entry["off"].get<std::string>(), &write.off) ||
+			if (!ParseHexUint64(entry["offset"].get<std::string>(), &write.source_address) ||
+			    !ParseBytes(entry["off"].get<std::string>(), &write.off) ||
 			    !ParseBytes(entry["on"].get<std::string>(), &write.on) ||
 			    write.off.size() != write.on.size()) {
 				return Fail(error, "invalid mod memory bytes");
@@ -122,8 +177,11 @@ void Translate(const Program& program, uint64_t source_base, uint64_t source_add
 }
 
 bool IsInsideProgram(const Program& program, uint64_t address, size_t size) {
-	return size != 0 && address >= program.base_vaddr &&
-	       address + size <= program.base_vaddr + program.mapped_size;
+	if (size == 0 || address < program.base_vaddr) {
+		return false;
+	}
+	const uint64_t offset = address - program.base_vaddr;
+	return offset <= program.mapped_size && size <= program.mapped_size - offset;
 }
 
 bool IsZero(const std::vector<uint8_t>& bytes) {

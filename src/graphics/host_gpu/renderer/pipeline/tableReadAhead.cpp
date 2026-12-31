@@ -776,7 +776,15 @@ bool TableReadAhead::GpuWrote(std::span<const uint64_t> assumed, Counts& counts)
 }
 
 bool TableReadAhead::Holds(const Origin& read) {
-	if (read.mappings != m_memory.mappings() || !std::ranges::all_of(read.held, [&](const Range& range) {
+	if (const auto now = m_memory.mappings(); read.mappings != now || now % 2u != 0) [[unlikely]] {
+		const auto keeps = [&](const Range& range) {
+			return m_memory.keeps_mapping(read.mappings, range.address, uint64_t {range.count} * 4u);
+		};
+		if (!std::ranges::all_of(read.held, keeps) || !std::ranges::all_of(read.open, keeps)) {
+			return false;
+		}
+	}
+	if (!std::ranges::all_of(read.held, [&](const Range& range) {
 		    return m_memory.holds(range.address, range.stamp);
 	    })) [[unlikely]] {
 		return false;

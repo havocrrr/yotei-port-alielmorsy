@@ -835,23 +835,42 @@ bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.half + 1u != state.lane_count) {
 		return false;
 	}
-	// LDS barriers are cheap; keep the conservative fence on dispatcher fallback.
-	if (state.program.dispatcher_fallback || ctx.Memory(inst).kind == IR::ResourceKind::Lds) {
+	if (state.program.dispatcher_fallback) {
 		return true;
 	}
-	const auto orders = [](const IR::Inst& other) {
+	// The fence of an LDS atomic orders LDS alone. Other atomics need none, and neither does what comes behind
+	// a barrier of the guest or of FindWaveBarriers.
+	const bool lds    = ctx.Memory(inst).kind == IR::ResourceKind::Lds;
+	const auto orders = [&](const IR::Inst& other) {
 		const auto op = other.GetOpcode();
+		if (lds) {
+			const auto access = IR::SharedAccessOf(op);
+			return access != IR::SharedAccess::None && access != IR::SharedAccess::Atomic &&
+			       ctx.Memory(other).kind == IR::ResourceKind::Lds;
+		}
 		return IR::HasSideEffects(op) || IR::BufferAccessOf(op) != IR::BufferAccess::None ||
 		       IR::SharedAccessOf(op) != IR::SharedAccess::None ||
 		       IR::AddressOpcodeInfoOf(op).access != IR::AddressAccess::None ||
 		       IR::ImageOpcodeInfoOf(op).access != IR::ImageAccess::None ||
 		       op == IR::ValueOpcode::BvhIntersect || op == IR::ValueOpcode::Bvh8Intersect;
 	};
-	bool behind = false;
-	for (const auto& other: *inst.Parent()) {
-		if (behind && orders(other)) return true;
-		behind |= &other == &inst;
-	}
+	const auto& barriers = state.wave_barriers;
+	const auto  ends     = [&](const IR::Inst& other) {
+		return lds && (other.GetOpcode() == IR::ValueOpcode::Barrier || barriers.before.contains(&other));
+	};
+	enum class Path { Orders, Ends, GoesOn };
+	const auto follow = [&](const IR::Block& block, const IR::Inst* after) {
+		for (const auto& other: block) {
+			if (after == nullptr) {
+				if (ends(other)) return Path::Ends;
+				if (orders(other)) return Path::Orders;
+			} else if (&other == after) {
+				after = nullptr;
+			}
+		}
+		return lds && barriers.at_end.contains(&block) ? Path::Ends : Path::GoesOn;
+	};
+	if (const auto own = follow(*inst.Parent(), &inst); own != Path::GoesOn) return own == Path::Orders;
 	std::vector<const IR::Block*>        work {inst.Parent()};
 	std::unordered_set<const IR::Block*> visited;
 	while (!work.empty()) {
@@ -860,8 +879,9 @@ bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst) {
 		for (const auto* next: block->ImmSuccessors()) {
 			// A loop back to the atomic finds the atomic itself.
 			if (!visited.insert(next).second) continue;
-			if (std::ranges::any_of(*next, orders)) return true;
-			work.push_back(next);
+			const auto path = follow(*next, nullptr);
+			if (path == Path::Orders) return true;
+			if (path == Path::GoesOn) work.push_back(next);
 		}
 	}
 	return false;

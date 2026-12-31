@@ -61,6 +61,7 @@ struct GraphicContext {
 	bool                               draw_indirect_count_enabled           = false;
 	bool                               occlusion_queries_enabled             = false;
 	bool                               occlusion_query_precise_enabled       = false;
+	bool                               low_latency2_enabled                  = false;
 	bool                               supports_block_texel_view              = false;
 	bool                                      mesh_shader_enabled                   = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
@@ -167,6 +168,10 @@ struct GraphicContext {
 
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
+	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL UpscalerInstanceProcAddr(VkInstance instance,
+	                                                                         const char* name);
+	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL UpscalerDeviceProcAddr(VkDevice    device,
+	                                                                       const char* name);
 	void               LogMemoryBudget() const;
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;

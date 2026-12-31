@@ -4,6 +4,7 @@
 #include "common/longFrames.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/lockBoost.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
 
@@ -55,16 +56,25 @@ constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 	std::_Exit(322);
 }
 
+struct SpinLock {
+	[[nodiscard]] bool test(std::memory_order order) const noexcept { return flag.test(order); }
+
+	std::atomic_flag      flag = ATOMIC_FLAG_INIT;
+	std::atomic<uint32_t> owner {0}; // Only for LockBoost.
+};
+
 class SpinGuard final {
 public:
-	explicit SpinGuard(std::atomic_flag& lock): m_lock(lock) {
-		if (!m_lock.test_and_set(std::memory_order_acquire)) [[likely]] {
+	explicit SpinGuard(SpinLock& lock): m_lock(lock) {
+		if (!m_lock.flag.test_and_set(std::memory_order_acquire)) [[likely]] {
+			m_lock.owner.store(LockBoost::Self(), std::memory_order_relaxed);
 			return;
 		}
+		LockBoost::Wait                 wait;
 		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::PageLock);
 		do {
 			// Wait on reads, so the holder's cache line is not written until the lock is free.
-			while (m_lock.test(std::memory_order_relaxed)) {
+			while (m_lock.flag.test(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(_M_X64)
 				_mm_pause();
 #elif defined(_M_ARM64)
@@ -72,14 +82,19 @@ public:
 #elif defined(__aarch64__)
 				asm volatile("yield");
 #endif
+				wait.Spin(m_lock.owner);
 			}
-		} while (m_lock.test_and_set(std::memory_order_acquire));
+		} while (m_lock.flag.test_and_set(std::memory_order_acquire));
+		m_lock.owner.store(LockBoost::Self(), std::memory_order_relaxed);
 	}
-	~SpinGuard() { m_lock.clear(std::memory_order_release); }
+	~SpinGuard() {
+		m_lock.owner.store(0, std::memory_order_relaxed);
+		m_lock.flag.clear(std::memory_order_release);
+	}
 	KYTY_CLASS_NO_COPY(SpinGuard);
 
 private:
-	std::atomic_flag& m_lock;
+	SpinLock& m_lock;
 };
 
 void Pause() {
@@ -177,10 +192,10 @@ struct PageManager::Impl {
 
 	struct Region {
 		std::array<PageState, REGION_PAGES>             pages;
-		std::atomic_flag                                lock = ATOMIC_FLAG_INIT;
+		SpinLock                                        lock;
 		// Held for every protection call and taken before `lock`. A late close gives `lock` back during its
 		// call, so all that relies on the protections or takes watchers away holds both.
-		std::atomic_flag                                protect = ATOMIC_FLAG_INIT;
+		SpinLock                                        protect;
 		std::array<std::atomic<uint32_t>, REGION_PAGES> stamps {};
 		// Pages that nobody may read, though the host still lets them. Changed with the lock held.
 		RegionBits                                      late;
@@ -661,6 +676,7 @@ void PageManager::PrintLateCloses(std::FILE* out, uint64_t frames) {
 	             static_cast<double>(counts.made_by_thread) / n, static_cast<double>(counts.waits) / n,
 	             static_cast<double>(counts.passed) / n,
 	             static_cast<unsigned long long>(counts.wrong));
+	LockBoost::Print(out, frames);
 }
 
 void PageManager::HoldLateCloses(bool hold) noexcept {

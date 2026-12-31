@@ -1554,15 +1554,24 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		    ParticleCountHook::Matches(title_id, version, memory, game->mapped_size)) {
 			counts_taken = true;
 			ParticleCounts::Start(mode);
-			ParticleCountHook::Install(memory, {IsClosedToReads, StoreParticleRecord});
-			(void)Common::VirtualMemory::FlushInstructionCache(
-			    game->base_vaddr + ParticleCountHook::ReadOffset, ParticleCountHook::Read.size());
-			(void)Common::VirtualMemory::FlushInstructionCache(
-			    game->base_vaddr + ParticleCountHook::SetUpOffset, ParticleCountHook::SetUp.size());
-			if (ParticleCountHook::MatchesBox(memory)) {
-				ParticleCountHook::InstallBox(memory);
-				(void)Common::VirtualMemory::FlushInstructionCache(
-				    game->base_vaddr + ParticleCountHook::BoxOffset, ParticleCountHook::Box.size());
+			const bool v2 = ParticleCountHook::Is2002(version);
+			if (v2) {
+				ParticleCounts::g_layout = ParticleCounts::Layout2002;
+				ParticleCountHook::Install2002(memory, {IsClosedToReads, StoreParticleRecord});
+			} else {
+				ParticleCountHook::Install(memory, {IsClosedToReads, StoreParticleRecord});
+			}
+			const auto flush = [&](uint64_t offset, uint64_t size) {
+				(void)Common::VirtualMemory::FlushInstructionCache(game->base_vaddr + offset, size);
+			};
+			flush(v2 ? ParticleCountHook::ReadOffset2002 : ParticleCountHook::ReadOffset,
+			      ParticleCountHook::Read2002.size());
+			flush(v2 ? ParticleCountHook::SetUpOffset2002 : ParticleCountHook::SetUpOffset,
+			      ParticleCountHook::SetUp.size());
+			if (ParticleCountHook::MatchesBox(memory, version)) {
+				ParticleCountHook::InstallBox(memory, version);
+				flush(v2 ? ParticleCountHook::BoxOffset2002 : ParticleCountHook::BoxOffset,
+				      ParticleCountHook::Box.size());
 			} else {
 				Log::WriteToConsoleAndLog("KYTY_LAST_PARTICLE_COUNT: waits for boxes, unknown code.\n");
 			}
@@ -1619,7 +1628,7 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		    : ParticleCounts::ParseMode(std::getenv("KYTY_LAST_PARTICLE_COUNT")) ==
 		            ParticleCounts::Mode::Off
 		        ? "off (switched off)"
-		        : "off (1.512 only)",
+		        : "off (unknown code)",
 		    version == "01.512.000" ? "on"
 		    : version == "02.002.000"
 		        ? "on, but for the fused MADs of one forward shader and the buffers of one cloth solver"

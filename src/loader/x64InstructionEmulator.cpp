@@ -1078,15 +1078,26 @@ bool IsExtractStore(ZydisMnemonic mnemonic, uint32_t& expected_bytes) noexcept {
 	}
 }
 
-bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
-                  const ZydisDecodedOperand* operands, uint64_t fault_vaddr, StoreWriter write,
-                  bool& decoded) {
+bool BatchStoresEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BATCH_STORES");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool EmulateStoreCore(Context& context, const ZydisDecodedInstruction& instruction,
+                      const ZydisDecodedOperand* operands, uint64_t fault_vaddr,
+                      bool match_whole_page, StoreWriter write, bool& decoded) {
 	const auto&    target = operands[0];
 	const uint32_t bytes  = target.size / 8u;
 	if (target.type != ZYDIS_OPERAND_TYPE_MEMORY || bytes == 0 || bytes > 32) {
 		return false;
 	}
 	if (instruction.meta.category == ZYDIS_CATEGORY_STRINGOP) {
+		if (match_whole_page) {
+			return false;
+		}
 		decoded = true;
 		return TryEmulateStringStore(context, instruction, bytes, fault_vaddr, write);
 	}
@@ -1132,8 +1143,16 @@ bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
 	}
 	uint64_t address = 0;
 	if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &target, context.Rip(), &registers,
-	                                             &address)) ||
-	    fault_vaddr < address || fault_vaddr - address >= bytes) {
+	                                             &address))) {
+		return false;
+	}
+	if (match_whole_page) {
+		const uint64_t fault_page = fault_vaddr & ~0xfffull;
+		if ((address & ~0xfffull) != fault_page ||
+		    ((address + bytes - 1u) & ~0xfffull) != fault_page) {
+			return false;
+		}
+	} else if (fault_vaddr < address || fault_vaddr - address >= bytes) {
 		return false;
 	}
 	decoded = true;
@@ -1146,10 +1165,12 @@ bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
 
 bool DecodeInstruction(const Context& context, ZydisDecodedInstruction& instruction,
                        ZydisDecodedOperand (&operands)[ZYDIS_MAX_OPERAND_COUNT]) {
-	ZydisDecoder decoder {};
-	return ZYAN_SUCCESS(
-	           ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) &&
-	       ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,
+	static const ZydisDecoder decoder = [] {
+		ZydisDecoder d {};
+		ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+		return d;
+	}();
+	return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,
 	                                           reinterpret_cast<const void*>(context.Rip()),
 	                                           ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction, operands));
 }
@@ -1291,8 +1312,28 @@ bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter wri
 	if (!DecodeInstruction(context, instruction, operands)) {
 		return false;
 	}
-	bool decoded = false;
-	if (EmulateStore(context, instruction, operands, fault_vaddr, write, decoded)) {
+	const uint64_t code_page_end = (context.Rip() & ~0xfffull) + 0x1000ull;
+	bool           decoded       = false;
+	if (EmulateStoreCore(context, instruction, operands, fault_vaddr, false, write, decoded)) {
+		if (BatchStoresEnabled() && instruction.meta.category != ZYDIS_CATEGORY_STRINGOP) {
+			constexpr uint32_t MaxBatchedStores = 15;
+			for (uint32_t i = 0; i < MaxBatchedStores; ++i) {
+				if (context.Rip() + ZYDIS_MAX_INSTRUCTION_LENGTH > code_page_end) {
+					break;
+				}
+				ZydisDecodedInstruction next_inst {};
+				ZydisDecodedOperand     next_ops[ZYDIS_MAX_OPERAND_COUNT] {};
+				if (!DecodeInstruction(context, next_inst, next_ops) ||
+				    next_inst.meta.category == ZYDIS_CATEGORY_STRINGOP) {
+					break;
+				}
+				bool next_decoded = false;
+				if (!EmulateStoreCore(context, next_inst, next_ops, fault_vaddr, true, write,
+				                      next_decoded)) {
+					break;
+				}
+			}
+		}
 		return true;
 	}
 	if (static std::atomic_bool logged[ZYDIS_MNEMONIC_MAX_VALUE + 1];

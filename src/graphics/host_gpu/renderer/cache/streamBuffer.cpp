@@ -363,7 +363,7 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 		EXIT("Buffer: overlapping self-copy\n");
 	}
 	command.EndRendering();
-	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command, true)
 	                                  : command.Handle();
 	if (!g_one_barrier) [[unlikely]] {
 		const vk::BufferMemoryBarrier before[] = {
@@ -393,7 +393,7 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	}
 	auto& command = Scheduler().Current();
 	command.EndRendering();
-	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command, true)
 	                                  : command.Handle();
 	if (!g_one_barrier) [[unlikely]] {
 		const auto before = Barrier(offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite);

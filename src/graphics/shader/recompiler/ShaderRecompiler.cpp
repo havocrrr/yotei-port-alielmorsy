@@ -20,6 +20,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <array>
@@ -647,6 +648,42 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	return result;
 }
 
+static void DropListedHalves(IR::Program& ir) {
+	if (!IR::DropsOverwrittenHalves(ir.shader_hash)) return;
+	const auto lane_moves = [&] {
+		size_t count = 0;
+		for (const auto* block: ir.blocks) {
+			count += std::ranges::count_if(*block, [](const IR::Inst& inst) {
+				const auto op = inst.GetOpcode();
+				return op == IR::ValueOpcode::DppMoveU32 || op == IR::ValueOpcode::DppUpdateU32 ||
+				       op == IR::ValueOpcode::Permlane16U32;
+			});
+		}
+		return count;
+	};
+	const auto before  = lane_moves();
+	const auto dropped = IR::DropOverwrittenHalves(ir);
+	if (dropped != 0) {
+		IR::ForwardActiveValues(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
+	std::fprintf(stderr, "ShaderRecompiler: 0x%016" PRIx64 ": %u overwritten halves dropped, lane moves %zu, then %zu\n",
+	             ir.shader_hash, dropped, before, lane_moves());
+}
+
+static void SplitListedLoops(IR::Program& ir) {
+	if (!IR::g_threads_reconverge || !IR::SplitsPieceLoops(ir.shader_hash)) return;
+	const auto loops = IR::SplitPieceLoops(ir);
+	if (loops.split != 0) {
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
+	auto text = fmt::format("ShaderRecompiler: 0x{:016x}: {} of {} loops over pieces split by thread",
+	                        ir.shader_hash, loops.split, loops.split + loops.refused.size());
+	for (const auto* why: loops.refused) text += fmt::format(" [{}]", why);
+	std::fprintf(stderr, "%s\n", text.c_str());
+}
+
 CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
                              const IR::ResourceSpecialization& specialization,
                              IR::PushData::Window push_data) {
@@ -712,6 +749,8 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	// Last, since the passes above match the selects this removes.
 	IR::ForwardActiveValues(ir);
 	IR::EliminateDeadCode(ir.blocks);
+	DropListedHalves(ir);
+	SplitListedLoops(ir);
 
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;

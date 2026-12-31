@@ -8,6 +8,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -121,6 +123,7 @@ struct EmitterState {
 	ShaderStageInputInfo                             input_info;
 	const Profile&                                      profile;
 	bool                                            workgroup_visibility = false; // See SeesOnlyOwnWorkgroup.
+	IR::WaveBarriers                                wave_barriers; // Those the guest does without.
 	const bool drop_volatile   = EnvEnabledByDefault("KYTY_COHERENT_NO_VOLATILE");
 	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
 	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
@@ -148,6 +151,9 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Each half of a wave is a subgroup, and lanes take values from each other. A group of one row makes sure
+	// that the lanes of a subgroup follow each other as in the guest's wave.
+	bool                                             linear_halves           = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -180,6 +186,8 @@ struct EmitterState {
 	uint32_t                                         mesh_walk_table         = 0;
 	uint32_t                                         mesh_walk_capacity      = 0; // Triangles.
 	uint32_t                                         mesh_walk_lanes         = 0; // Invocations per group.
+	// What follows from a ThreadPiece: equal in the lanes of a thread, not in the threads of a wave.
+	std::unordered_set<const IR::Inst*>              thread_values;
 	std::vector<PageBase>                            page_bases;
 	std::unordered_map<const IR::Inst*, uint32_t>    page_base_of_load;
 	// Bases by the instruction whose emission they come before (first) or after (second).
@@ -220,6 +228,9 @@ struct EmitterState {
 	std::vector<OutputBinding> outputs;
 	std::vector<uint32_t>      interface_variables;
 	std::unordered_map<uint32_t, uint32_t> constant_arrays; // The variable of each constant.
+	std::vector<uint32_t>                  value_types;
+	std::vector<uint32_t>                  bitcast_sources;
+	std::unordered_map<uint64_t, uint32_t> block_bitcasts;
 };
 
 uint32_t TypeVoid(EmitterState& state);
@@ -247,8 +258,54 @@ uint32_t TypePushConstantElementPointer(EmitterState& state);
 uint32_t TypeU32ArrayPointer(EmitterState& state, spv::StorageClass storage_class, uint32_t dwords);
 uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_class);
 
+inline void RecordValueType(EmitterState& state, uint32_t id, uint32_t type) {
+	if (id == 0 || type == 0) {
+		return;
+	}
+	if (id >= state.value_types.size()) {
+		state.value_types.resize(id + 1u, 0u);
+	}
+	state.value_types[id] = type;
+}
+
+inline uint32_t ValueTypeOf(const EmitterState& state, uint32_t id) {
+	return id < state.value_types.size() ? state.value_types[id] : 0u;
+}
+
+inline uint32_t EmitBitcast(EmitterState& state, uint32_t result_type, uint32_t value) {
+	static const bool fold = EnvEnabledByDefault("KYTY_FOLD_BITCASTS");
+	uint64_t          key  = 0;
+	if (fold) {
+		if (ValueTypeOf(state, value) == result_type && result_type != 0) {
+			return value;
+		}
+		if (value < state.bitcast_sources.size() && state.bitcast_sources[value] != 0) {
+			const auto source = state.bitcast_sources[value];
+			if (ValueTypeOf(state, source) == result_type && result_type != 0) {
+				return source;
+			}
+		}
+		key = (uint64_t {value} << 32u) | result_type;
+		if (const auto it = state.block_bitcasts.find(key); it != state.block_bitcasts.end()) {
+			return it->second;
+		}
+	}
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpBitcast, result_type, result, value);
+	RecordValueType(state, result, result_type);
+	if (fold) {
+		if (result >= state.bitcast_sources.size()) {
+			state.bitcast_sources.resize(result + 1u, 0u);
+		}
+		state.bitcast_sources[result] = value;
+		state.block_bitcasts.emplace(key, result);
+	}
+	return result;
+}
+
 inline void EmitLabel(EmitterState& state, uint32_t label) {
 	state.current_label = label;
+	state.block_bitcasts.clear();
 	state.builder.AddFunction(spv::OpLabel, label);
 	if (state.debug_source != 0 && state.current_block != nullptr) {
 		// Source lines encode the containing native block's byte offset plus one.
@@ -262,13 +319,19 @@ uint32_t TypeId(EmitterState& state, IR::Type type);
 // Shared instruction construction; typed aliases add no forwarding functions.
 template <spv::Op opcode, IR::Type type, typename... Args>
 uint32_t EmitNative(EmitterState& state, Args... args) {
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(opcode, TypeId(state, type), result, args...);
-	if constexpr (type == IR::Type::F64 &&
-	              (opcode == spv::OpFMul || opcode == spv::OpFDiv || opcode == spv::OpExtInst)) {
-		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	const auto result_type = TypeId(state, type);
+	if constexpr (opcode == spv::OpBitcast) {
+		return EmitBitcast(state, result_type, args...);
+	} else {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(opcode, result_type, result, args...);
+		RecordValueType(state, result, result_type);
+		if constexpr (type == IR::Type::F64 &&
+		              (opcode == spv::OpFMul || opcode == spv::OpFDiv || opcode == spv::OpExtInst)) {
+			state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+		}
+		return result;
 	}
-	return result;
 }
 
 uint32_t GlslStd450(EmitterState& state);
@@ -279,8 +342,12 @@ uint32_t EmitGlsl(EmitterState& state, Args... args) {
 }
 
 inline uint32_t Unary(EmitterState& state, spv::Op opcode, uint32_t type, uint32_t value) {
+	if (opcode == spv::OpBitcast) {
+		return EmitBitcast(state, type, value);
+	}
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(opcode, type, result, value);
+	RecordValueType(state, result, type);
 	return result;
 }
 
@@ -294,6 +361,7 @@ inline uint32_t Binary(EmitterState& state, spv::Op opcode, uint32_t type, uint3
                        uint32_t rhs) {
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(opcode, type, result, lhs, rhs);
+	RecordValueType(state, result, type);
 	return result;
 }
 
@@ -301,6 +369,7 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
                        uint32_t false_value) {
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
+	RecordValueType(state, result, type);
 	return result;
 }
 
@@ -389,7 +458,10 @@ uint32_t ImageViewSizeType(EmitterState& state, ImageDimension dimension);
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                                 uint32_t array_index = 0);
 
+// Equal in all lanes, but with a ThreadPiece only in those of one thread.
 bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int depth = 0);
+// Whether threads may select different descriptors with the key.
+bool IsNonUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value);
 
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                              uint32_t array_index = 0, bool non_uniform = true);
@@ -570,6 +642,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
                              uint32_t scope);
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+void EmitWaveBarrier(EmitterState& state);
 // Whether the barrier after this atomic can order anything: with no access to memory behind it on any
 // path, there is nothing that it could keep in order.
 bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst);

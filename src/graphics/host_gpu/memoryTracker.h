@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -25,6 +27,12 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t CpuWriteEpoch() const noexcept {
+		return m_cpu_write_epoch.load(std::memory_order_acquire);
+	}
+	void               BumpCpuWriteEpoch() noexcept {
+		m_cpu_write_epoch.fetch_add(1, std::memory_order_release);
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// Any thread: closes the CPU-modified pages to stores before their upload is due. Leaves out
@@ -33,6 +41,15 @@ public:
 	[[nodiscard]] bool HasRegion(uint64_t vaddr) const noexcept {
 		return vaddr < TRACKER_ADDRESS_SIZE &&
 		       m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire) != nullptr;
+	}
+	void FetchCpuState(uint64_t vaddr) const noexcept {
+		if (vaddr < TRACKER_ADDRESS_SIZE) {
+			if (const auto* manager =
+			        m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_relaxed);
+			    manager != nullptr) {
+				manager->FetchCpuBits(vaddr % TRACKER_REGION_SIZE);
+			}
+		}
 	}
 	// The caller stored to pages without GPU-modified bytes past their protection.
 	void               MarkRegionAsStored(uint64_t vaddr, uint64_t size);
@@ -50,6 +67,7 @@ public:
 			} else {
 				std::scoped_lock lock(manager->lock);
 				(void)manager->MarkStored(offset, bytes);
+				BumpCpuWriteEpoch();
 				on_marked(index * TRACKER_REGION_SIZE + offset, bytes);
 			}
 			remaining -= bytes;
@@ -67,6 +85,10 @@ public:
 	template <typename Store, typename OnMarked>
 	[[nodiscard]] StorePastResult StorePast(uint64_t vaddr, uint64_t size, Store&& store,
 	                                        OnMarked&& on_marked) {
+		static const bool unlocked_stores = [] {
+			const char* value = std::getenv("KYTY_UNLOCKED_STORES");
+			return value == nullptr || value[0] != '0';
+		}();
 		ValidateRange(vaddr, size);
 		EXIT_IF(size == 0 || size > TRACKER_REGION_SIZE);
 		const auto offset = vaddr % TRACKER_REGION_SIZE;
@@ -74,6 +96,11 @@ public:
 		// Without a region the GPU thread could make one meanwhile.
 		auto* const lower = GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE);
 		auto* const upper = first != size ? GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE + 1u) : nullptr;
+		if (unlocked_stores && upper == nullptr && lower->BeginStore(offset, size)) [[likely]] {
+			const bool stored = store();
+			lower->EndStore();
+			return stored ? StorePastResult::AlreadyDirty : StorePastResult::NotStored;
+		}
 		// In ascending order, as ForEachUploadRange.
 		std::unique_lock lower_lock(lower->lock);
 		std::unique_lock<TrackingSpinLock> upper_lock;
@@ -89,11 +116,16 @@ public:
 		}
 		bool marked = lower->MarkStored(offset, first);
 		if (marked) {
+			BumpCpuWriteEpoch();
 			on_marked(vaddr, first);
 		}
 		if (upper != nullptr && upper->MarkStored(0, size - first)) [[unlikely]] {
+			BumpCpuWriteEpoch();
 			on_marked(vaddr + first, size - first);
 			marked = true;
+		}
+		if (upper == nullptr) {
+			lower->NoteStored(offset, first);
 		}
 		return marked ? StorePastResult::MarkedDirty : StorePastResult::AlreadyDirty;
 	}
@@ -113,6 +145,7 @@ public:
 					return false;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+				BumpCpuWriteEpoch();
 			}
 			remaining -= bytes;
 			offset = 0;
@@ -138,6 +171,7 @@ public:
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+				BumpCpuWriteEpoch();
 				return false;
 			}();
 			if (should_flush) {
@@ -201,6 +235,25 @@ public:
 		}
 	}
 
+	// As ForEachUploadRange for a read, but passes over what lies in regions that another thread has
+	// locked, and calls busy(vaddr, size) for it. That stays dirty, and the caller must still upload it.
+	template <typename RangeFunc, typename BusyFunc>
+	void ForEachFreeUploadRange(uint64_t vaddr, uint64_t size, RangeFunc&& range_func, BusyFunc&& busy) {
+		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
+		uint64_t start = vaddr;
+		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			const auto address = std::exchange(start, start + bytes);
+			if (!manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
+				return;
+			}
+			if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+				return;
+			}
+			busy(address, bytes);
+		});
+	}
+
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
 
@@ -241,6 +294,7 @@ private:
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;
+	std::atomic<uint64_t>                          m_cpu_write_epoch {1};
 };
 
 } // namespace Libs::Graphics

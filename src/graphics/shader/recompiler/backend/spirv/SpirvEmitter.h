@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -39,6 +40,9 @@ inline constexpr Profile DefaultProfile {};
 // Whether compute shaders with 64-lane waves may run each half as a subgroup of 32. KYTY_WAVE32_CS=0
 // keeps both halves in one thread; the shader store has a file for each setting.
 bool SplitsWaves();
+// What keeps the halves of a compute shader's waves from running as subgroups of their own, or nothing if they
+// do. Of a program that is ready to be emitted.
+std::string WhyWholeWaves(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup);
 // Whether f16 maths may run in f16. KYTY_NATIVE_F16=0 keeps it in f32, with its own store file too.
 bool AllowsNativeF16();
 
@@ -47,6 +51,26 @@ bool AllowsNativeF16();
 constexpr bool PlacesMeshParticles(uint64_t shader_hash) {
 	return shader_hash == 0x9ef8d7490c3c2086ull || shader_hash == 0x2c38c3b24c35f102ull ||
 	       shader_hash == 0xc5423e10d3225ce2ull || shader_hash == 0x3c1ecbf1eaf43cf7ull;
+}
+
+// How often a shader walks the triangles of a mesh as above, or 0 for all others.
+constexpr uint32_t MeshWalkCount(uint64_t shader_hash) {
+	// Of 02.002.000. Not in PlacesMeshParticles: where their srt words lie was not checked.
+	switch (shader_hash) {
+		case 0x85345fc443c5178full:
+		case 0x73b6a2fc1ccbbf27ull:
+		case 0x1644eb398013a14eull:
+		case 0x88ed2a5653800e9cull: return 4u;
+		case 0xd7587a2c21acb403ull:
+		case 0xfabe2a67e496929aull:
+		case 0xa893be6e5bb32506ull:
+		case 0x503a70b8f33a55bbull:
+		case 0xe61c8f3963243550ull:
+		case 0x3abc17d816d88696ull:
+		case 0x44da548ff7af7310ull:
+		case 0x4d48fdfdfeff638full: return 5u;
+		default: return PlacesMeshParticles(shader_hash) ? 4u : 0u;
+	}
 }
 
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.

@@ -13472,13 +13472,16 @@ void TestComputeLdsAllocationIdentity() {
       for (size_t at = 0; (at = text.find("OpStore", at)) != std::string::npos; ++at) ++count;
       return count;
     };
-    opts.shader_hash = 0;
-    opts.input_info.compute = &cs32;
-    const auto other = RecompileForTest(tid_store, opts);
     Check(spv32.find("OpExecutionMode %main LocalSize 32 1 1") != std::string::npos &&
-              stores(spv32) == 1u && stores(DisassembleSpirvBinary(res64.spirv)) == 2u &&
-              stores(DisassembleSpirvBinary(other.spirv)) == 2u,
-          "only the listed shaders should drop the high half of a 32-thread group");
+              stores(spv32) == 1u && stores(DisassembleSpirvBinary(res64.spirv)) == 2u,
+          "the listed shaders should drop the high half of a 32-thread group");
+    // The last two also walk meshes, but keep both halves.
+    opts.input_info.compute = &cs32;
+    for (const uint64_t other : {0ull, 0xd7587a2c21acb403ull, 0xfabe2a67e496929aull}) {
+      opts.shader_hash = other;
+      Check(stores(DisassembleSpirvBinary(RecompileForTest(tid_store, opts).spirv)) == 2u,
+            "other shaders should keep the high half of a 32-thread group");
+    }
   }
 
   auto tg_size_disabled = lds_896;

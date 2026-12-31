@@ -11,6 +11,8 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "graphics/shader/recompiler/ir/passes/ActiveValueForwarding.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "loader/systemContent.h"
 #include "shaderCode.h"
@@ -72,6 +74,21 @@ ShaderBuild g_shader_build {
         }, // Walks to the root of a broken tree never ended.
         [](const ShaderModule& module) { return module.info.shader_hash == 0xcbe672c242463bc8ull; },
         // The same in this shader, for stores that already have the line above without it.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::Frontend::ListedNodesPc(module.info.shader_hash) != UINT32_MAX;
+        }, // RTX 50 cards rotated nodes that are not in the list.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::IR::SplitsPieceLoops(module.info.shader_hash);
+        }, // Not broken, but slow, and so large that the renewal gets to them last.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::IR::DropsOverwrittenHalves(module.info.shader_hash);
+        }, // Not broken, but slow.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::IR::NeedsWaveBarriers(module.info.shader_hash);
+        }, // Contact shadows and other 1-wave LDS shaders need barriers on host threads.
+        [](const ShaderModule& module) {
+            return module.info.stage == ShaderType::Compute;
+        }, // RTX 50 cards ran lanes that are done in other compute shaders too, see EmitConditionRef.
     }};
 
 namespace {

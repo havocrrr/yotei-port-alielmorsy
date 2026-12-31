@@ -283,6 +283,7 @@ private:
 	void Destroy();
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
+	void SetReflexMarker(VkLatencyMarkerNV marker);
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
@@ -306,6 +307,14 @@ private:
 	uint32_t                       m_image_index         = 0;
 	uint32_t                       m_frame_index         = 0;
 	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
+
+	PFN_vkSetLatencySleepModeNV    m_set_latency_sleep_mode = nullptr;
+	PFN_vkLatencySleepNV           m_latency_sleep          = nullptr;
+	PFN_vkSetLatencyMarkerNV       m_set_latency_marker     = nullptr;
+	vk::Semaphore                  m_reflex_semaphore       = nullptr;
+	bool                           m_reflex_active          = false;
+	uint64_t                       m_reflex_present_id      = 0;
+	uint64_t                       m_reflex_sleep_value     = 0;
 };
 
 struct Presenter::Impl {
@@ -506,10 +515,66 @@ void Swapchain::Create() {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
+	// KYTY_REFLEX: 0 = Off, 1 = On+Boost (default), 2 = On (no boost).
+	static const int reflex_mode = [] {
+		const char* env = std::getenv("KYTY_REFLEX");
+		if (env == nullptr || env[0] == '\0') {
+			return 1;
+		}
+		if (env[0] == '0') {
+			return 0;
+		}
+		return env[0] == '2' ? 2 : 1;
+	}();
+	const bool want_reflex = graphics.low_latency2_enabled && reflex_mode != 0;
+	if (want_reflex && m_set_latency_sleep_mode == nullptr) {
+		m_set_latency_sleep_mode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(
+		    graphics.device.getProcAddr("vkSetLatencySleepModeNV"));
+		m_latency_sleep = reinterpret_cast<PFN_vkLatencySleepNV>(
+		    graphics.device.getProcAddr("vkLatencySleepNV"));
+		m_set_latency_marker = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(
+		    graphics.device.getProcAddr("vkSetLatencyMarkerNV"));
+	}
+	const bool reflex_procs_ok = want_reflex && m_set_latency_sleep_mode != nullptr &&
+	                             m_latency_sleep != nullptr && m_set_latency_marker != nullptr;
+	VkSwapchainLatencyCreateInfoNV latency_info {};
+	if (reflex_procs_ok) {
+		latency_info.sType             = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+		latency_info.latencyModeEnable = VK_TRUE;
+		create_info.pNext              = &latency_info;
+	}
 	create_info.clipped = VK_TRUE;
 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
 	EXIT_IF(m_handle == nullptr);
+	if (reflex_procs_ok) {
+		if (m_reflex_semaphore == nullptr) {
+			vk::SemaphoreTypeCreateInfo type_info {};
+			type_info.semaphoreType = vk::SemaphoreType::eTimeline;
+			type_info.initialValue  = 0;
+			vk::SemaphoreCreateInfo sem_info {};
+			sem_info.pNext = &type_info;
+			RequireVulkanSuccess(
+			    graphics.device.createSemaphore(&sem_info, nullptr, &m_reflex_semaphore),
+			    "vkCreateSemaphore (Reflex)");
+		}
+		VkLatencySleepModeInfoNV sleep_mode {};
+		sleep_mode.sType             = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+		sleep_mode.lowLatencyMode    = VK_TRUE;
+		sleep_mode.lowLatencyBoost   = reflex_mode == 1 ? VK_TRUE : VK_FALSE;
+		sleep_mode.minimumIntervalUs = 0;
+		const VkResult sleep_res =
+		    m_set_latency_sleep_mode(graphics.device, m_handle, &sleep_mode);
+		if (sleep_res == VK_SUCCESS) {
+			m_reflex_active = true;
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Vulkan: NVIDIA Reflex (VK_NV_low_latency2) enabled ({})\n",
+			    reflex_mode == 1 ? "On+Boost" : "On"));
+		} else {
+			LOGF("warning: vkSetLatencySleepModeNV returned %d; disabling Reflex\n",
+			     static_cast<int>(sleep_res));
+		}
+	}
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
 
 	m_images = EnumerateVulkan<vk::Image>(
@@ -553,6 +618,10 @@ void Swapchain::Create() {
 
 Swapchain::~Swapchain() {
 	Destroy();
+	if (m_reflex_semaphore != nullptr) {
+		m_window.graphic_ctx.device.destroySemaphore(m_reflex_semaphore, nullptr);
+		m_reflex_semaphore = nullptr;
+	}
 }
 
 void Swapchain::Destroy() {
@@ -596,6 +665,7 @@ void Swapchain::Destroy() {
 	if (m_handle != nullptr) {
 		graphics.device.destroySwapchainKHR(m_handle, nullptr);
 	}
+	m_reflex_active = false;
 
 	m_handle        = nullptr;
 	m_format        = vk::Format::eUndefined;
@@ -642,10 +712,38 @@ static bool PresentAcquireTimeoutEnabled() noexcept {
 	return enabled;
 }
 
+void Swapchain::SetReflexMarker(VkLatencyMarkerNV marker) {
+	if (!m_reflex_active || m_handle == nullptr || m_set_latency_marker == nullptr) {
+		return;
+	}
+	VkSetLatencyMarkerInfoNV info {};
+	info.sType     = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+	info.presentID = m_reflex_present_id;
+	info.marker    = marker;
+	m_set_latency_marker(m_window.graphic_ctx.device, m_handle, &info);
+}
+
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	if (m_reflex_active && m_reflex_semaphore != nullptr && m_latency_sleep != nullptr) {
+		const uint64_t sleep_val = ++m_reflex_sleep_value;
+		VkLatencySleepInfoNV sleep_info {};
+		sleep_info.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+		sleep_info.signalSemaphore = m_reflex_semaphore;
+		sleep_info.value           = sleep_val;
+		if (m_latency_sleep(m_window.graphic_ctx.device, m_handle, &sleep_info) == VK_SUCCESS) {
+			vk::SemaphoreWaitInfo wait_info {};
+			wait_info.semaphoreCount = 1;
+			wait_info.pSemaphores    = &m_reflex_semaphore;
+			wait_info.pValues        = &sleep_val;
+			(void)m_window.graphic_ctx.device.waitSemaphores(&wait_info, uint64_t {100'000'000});
+		}
+		++m_reflex_present_id;
+		SetReflexMarker(VK_LATENCY_MARKER_SIMULATION_START_NV);
+		SetReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+	}
 	const bool     bounded = PresentAcquireTimeoutEnabled();
 	const uint64_t timeout = bounded ? uint64_t {250'000'000} : std::numeric_limits<uint64_t>::max();
 	const auto     result  = m_window.graphic_ctx.device.acquireNextImageKHR(
@@ -980,6 +1078,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler, bool new_picture) {
 	submit.AddSignal(m_render_complete[m_image_index]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
+	SetReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 	return tick;
 }
 
@@ -993,11 +1092,14 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
+	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_START_NV);
 	vk::Result result;
 	{
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
+	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_END_NV);
+	SetReflexMarker(VK_LATENCY_MARKER_SIMULATION_END_NV);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:

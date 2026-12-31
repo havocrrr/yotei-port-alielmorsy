@@ -1166,12 +1166,89 @@ bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
 	return true;
 }
 
-void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask) {
+bool RenderExecutor::ChangesPass(const CommandBuffer& buffer, const NotedDraw* noted) const noexcept {
+	if (buffer.OpenPass() == 0 || !m_target_registers.known) {
+		return false;
+	}
+	const auto& hw      = buffer.GetRegisters();
+	const auto& shaders = buffer.GetShaders();
+	const auto& last    = m_target_registers;
+	const auto& rc      = hw.GetRenderControl();
+	if (rc.depth_clear_enable || rc.stencil_clear_enable) {
+		return true;
+	}
+	const auto& old_z = last.depth;
+	const auto& new_z = hw.GetDepthRenderTarget();
+	if (old_z.z_info.format != new_z.z_info.format ||
+	    old_z.z_info.num_samples != new_z.z_info.num_samples ||
+	    old_z.z_info.max_mip_level != new_z.z_info.max_mip_level ||
+	    old_z.stencil_info.format != new_z.stencil_info.format ||
+	    old_z.depth_view.slice_start != new_z.depth_view.slice_start ||
+	    old_z.depth_view.slice_max != new_z.depth_view.slice_max ||
+	    old_z.depth_view.current_mip_level != new_z.depth_view.current_mip_level ||
+	    old_z.size.x_max != new_z.size.x_max || old_z.size.y_max != new_z.size.y_max ||
+	    old_z.size.valid != new_z.size.valid ||
+	    old_z.z_read_base_addr != new_z.z_read_base_addr ||
+	    old_z.z_write_base_addr != new_z.z_write_base_addr ||
+	    old_z.stencil_read_base_addr != new_z.stencil_read_base_addr ||
+	    old_z.stencil_write_base_addr != new_z.stencil_write_base_addr) {
+		return true;
+	}
+	const bool     has_ps      = shaders.GetPs().ps_regs.data_addr != 0;
+	const uint32_t target_mask = hw.GetRenderTargetMask();
+	const uint32_t shader_mask = hw.GetShaderRegisters().m_cbShaderMask;
+	if (noted != nullptr && noted->ready) {
+		if (last.mrt_mask != noted->state.mrt_mask) {
+			return true;
+		}
+	} else {
+		if (last.mrt_mask != 0 && !has_ps) {
+			return true;
+		}
+		if (has_ps && ((last.mrt_mask == 0 && !last.had_ps) || last.target_mask != target_mask ||
+		               last.shader_mask != shader_mask)) {
+			const uint32_t write_mask = target_mask & shader_mask;
+			for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; ++slot) {
+				const bool was_bound = (last.mrt_mask & (1u << slot)) != 0;
+				const bool enabled   = render_target_mask_slot(write_mask, slot) != 0;
+				if (was_bound && !enabled) {
+					return true;
+				}
+				if (!was_bound && enabled && hw.GetRenderTarget(slot).base.addr != 0) {
+					return true;
+				}
+			}
+		}
+	}
+	for (auto mask = last.mrt_mask; mask != 0; mask &= mask - 1u) {
+		const auto  slot = static_cast<uint32_t>(std::countr_zero(mask));
+		const auto& a    = last.colors[slot];
+		const auto& b    = hw.GetRenderTarget(slot);
+		if (a.base.addr != b.base.addr ||
+		    a.view.base_array_slice_index != b.view.base_array_slice_index ||
+		    a.view.last_array_slice_index != b.view.last_array_slice_index ||
+		    a.view.current_mip_level != b.view.current_mip_level ||
+		    a.info.format != b.info.format || a.info.channel_type != b.info.channel_type ||
+		    a.info.channel_order != b.info.channel_order ||
+		    a.attrib.num_samples != b.attrib.num_samples ||
+		    a.attrib2.width != b.attrib2.width || a.attrib2.height != b.attrib2.height ||
+		    a.attrib2.num_mip_levels != b.attrib2.num_mip_levels ||
+		    a.attrib3.depth != b.attrib3.depth || a.attrib3.tile_mode != b.attrib3.tile_mode ||
+		    a.attrib3.dimension != b.attrib3.dimension) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps) {
 	auto&      last = m_target_registers;
 	const auto copy = [](auto& to, const auto& from) { std::memcpy(&to, &from, sizeof(to)); };
 	last.known       = true;
 	last.mrt_mask    = mrt_mask;
 	last.target_mask = hw.GetRenderTargetMask();
+	last.shader_mask = hw.GetShaderRegisters().m_cbShaderMask;
+	last.had_ps      = has_ps;
 	for (auto mask = mrt_mask; mask != 0; mask &= mask - 1u) {
 		const auto slot = static_cast<uint32_t>(std::countr_zero(mask));
 		copy(last.colors[slot], hw.GetRenderTarget(slot));
@@ -1298,7 +1375,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (!has_target) state.tess_drop = TessDropReason::NoTarget;
 		return has_target;
 	}
-	RememberTargets(hw, state.mrt_mask);
+	RememberTargets(hw, state.mrt_mask, state.ps_active);
 	targets.color_count = 0;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & (1u << slot)) != 0) {

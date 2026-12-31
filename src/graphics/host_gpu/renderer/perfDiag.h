@@ -260,6 +260,7 @@ struct Stats {
 	Counter                           gc_calls {0};
 	Counter                           idle_submits {0};
 	Counter                           pass_submits {0}; // Of these: inside a pass.
+	Counter                           submits_between_passes {0}; // Of these: at a pass change.
 	Counter                           readbacks_inside {0}; // Served within a packet.
 	Counter                           readbacks_joined {0}; // Shared a copy.
 	Counter                           readbacks_recorded {0}; // Of unsubmitted writes.
@@ -340,6 +341,8 @@ struct Stats {
 	Counter                           run_wait_peak {0};
 	Counter                           draws_noted {0}; // See KYTY_WORKER_READS.
 	Counter                           draws_prepared {0};
+	Counter                           run_flushes {0}; // Flushes kept inside a DrawRuns run.
+	Counter                           run_parts {0};   // Full runs recorded in parts.
 	Counter                           indirect_noted {0}; // Of the noted ones.
 	Counter                           indirect_at_once {0};
 	Counter                           lookups_used {0}; // See BufferCache::m_lookups_used.
@@ -867,12 +870,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out,
 	             "  READBACK_PATHS: transfer_ready=%.1f/s transfer_pending=%.1f/s deferred=%.1f/s "
 	             "guest_transfer=%.1f/s drain=%.1f/s | early submits: idle=%.1f/s (inside a "
-	             "pass %.1f/s) hot=%.1f/s | requests %.1f/s, answered before a sleep %.1f/s\n",
+	             "pass %.1f/s, between %.1f/s) hot=%.1f/s | requests %.1f/s, answered before a sleep %.1f/s\n",
 	             path(ReadbackPath::TransferReady), path(ReadbackPath::TransferPending),
 	             path(ReadbackPath::Deferred), path(ReadbackPath::GuestTransfer),
 	             path(ReadbackPath::Drain),
 	             s.idle_submits.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.pass_submits.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.submits_between_passes.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.hot_submits.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.requests.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.requests_awake.exchange(0, std::memory_order_relaxed) / seconds);
@@ -1211,7 +1215,7 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out,
 	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu | with "
 	             "dispatches: fetched ahead %.1f, waited for a thread %.1f times, %.3f ms, longest %.3f ms | "
-	             "indirect draws noted %.1f, done at once %.1f\n",
+	             "indirect draws noted %.1f, done at once %.1f | flushes kept %.1f, parts %.1f\n",
 	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.draws_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)),
@@ -1220,7 +1224,9 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.run_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 / frames,
 	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6,
 	             s.indirect_noted.exchange(0, std::memory_order_relaxed) / frames,
-	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames);
+	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_flushes.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_parts.exchange(0, std::memory_order_relaxed) / frames);
 	for (size_t kind = 0; kind < s.run_misses.size(); ++kind) {
 		std::fprintf(out, "    %s not prepared, per frame:", kind == 0 ? "draws" : "dispatches");
 		for (size_t why = 0; why < kRunMissNames.size(); ++why) {

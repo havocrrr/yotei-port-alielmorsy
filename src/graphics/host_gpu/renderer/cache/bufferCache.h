@@ -99,6 +99,7 @@ public:
 		_mm_prefetch(reinterpret_cast<const char*>(&m_page_lookups[(vaddr >> CACHING_PAGEBITS) % PAGE_LOOKUPS]),
 		             _MM_HINT_T0);
 #endif
+		m_memory_tracker.FetchCpuState(vaddr);
 	}
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is finished, and publishes the copies that landed.
@@ -124,6 +125,11 @@ public:
 	[[nodiscard]] uint64_t PageTableChanges() const noexcept {
 		return m_page_table_changes.load(std::memory_order_acquire);
 	}
+	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
+	[[nodiscard]] uint64_t CpuWriteEpoch() const noexcept {
+		return m_memory_tracker.CpuWriteEpoch();
+	}
+	[[nodiscard]] bool HasInPlaceRanges() const noexcept { return m_in_place_range_count != 0; }
 	// Any thread: what FindBuffer would find without a search, or nothing. It holds while PageTableChanges
 	// stays the one read before the call.
 	[[nodiscard]] BufferId PeekBuffer(uint64_t vaddr, uint64_t size) noexcept;
@@ -433,6 +439,12 @@ private:
 		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
+	struct WriteBacks { // Of one collection.
+		GuestTransfer* batch = nullptr;
+		uint32_t       count = 0;
+		uint64_t       bytes = 0;
+	};
+	void StartWriteBacks(const Buffer& buffer, WriteBacks& started);
 	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
 	struct GuestWait {
 		uint64_t       tick     = 0;
@@ -573,6 +585,8 @@ private:
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_max_address_read_bytes = 256ull * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	uint64_t m_next_write_back    = 0; // First m_gc_tick that may copy out of GPU-written buffers again.
+	uint64_t m_write_backs        = 0; // Diagnostics.
 	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
 	struct ParticleCount {
 		ParticleCounts::Slot*    slot = nullptr;

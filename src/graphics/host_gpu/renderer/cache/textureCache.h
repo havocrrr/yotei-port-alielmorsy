@@ -6,6 +6,7 @@
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "common/smallVector.h"
+#include "graphics/host_gpu/pageCounts.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
@@ -113,6 +114,8 @@ public:
 	// The images that overlap a range, as text, or nothing if none begins at its address.
 	[[nodiscard]] std::string DescribeImagesAt(uint64_t address, uint64_t size);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
+	// Without the lock, after a store: false if no image lies on the pages of the range and no fill in it.
+	[[nodiscard]] bool MayConcern(uint64_t address, uint64_t size) const noexcept;
 	// Returns whether an image or fill was there.
 	bool               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
@@ -344,6 +347,11 @@ private:
 	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
 	void                      RetireImage(ImageId id);
 	void                      TrimRetiredImages();
+	// Frees what a lookup that replaces an image in every frame left registered.
+	void                      SweepPiles(uint64_t tick);
+	static constexpr size_t   PileSize = 12;
+	std::vector<uint64_t>     m_pile_addresses;
+	uint64_t                  m_pile_prints = 0;
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id, bool retire = false);
@@ -376,7 +384,7 @@ private:
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
 	                                           ImageId cached, ImageId merged, bool exact_format);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
-	                                                ImageId cached);
+	                                                ImageId cached, ImageId merged = {});
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
 	void                        RefreshImage(ImageId id);
 	void                        ClearMetaLayer(ImageId id, uint32_t layer);
@@ -452,6 +460,7 @@ private:
 	ResolveCache&                                     m_resolve_cache;
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
+	PageCounts                                        m_image_pages; // The images of that table.
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_kept_textures; // Not in m_lru_cache.
 	uint64_t m_kept_bytes = 0, m_max_kept_bytes = 512ull << 20u;

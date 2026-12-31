@@ -19,6 +19,9 @@
 
 namespace Libs::Graphics {
 
+struct NotedDraw;
+struct NotedFlushes;
+
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
 enum class Pm4ProcessResult { Complete, Blocked };
@@ -172,13 +175,15 @@ private:
 	// The same for a direct dispatch with the registers it has now.
 	bool NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode);
 	// Records the noted draws or dispatches. Anything but register packets has to call it first.
-	void RecordNotedDraws();
+	void RecordNotedDraws(uint32_t kept = 0); // The newest `kept` draws stay noted.
+	// Does what the packets of these flushes do, behind the draws that were noted before them.
+	void RepeatFlushes(const NotedFlushes& flushes);
 	void ResumeReadAhead(const Pm4Execution& execution);
 	void SuspendPm4();
 	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
 	template <typename Dispatch>
 	void DispatchWithInputs(Dispatch&& dispatch);
-	void                CountDraw();
+	void                CountDraw(const NotedDraw* noted = nullptr);
 	// Nothing if the queue is suspended until the host can read it.
 	std::optional<uint32_t> NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

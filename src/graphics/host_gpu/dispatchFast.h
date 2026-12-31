@@ -53,12 +53,12 @@ inline int g_dispatch_runs = [] {
 
 // Also notes dispatches whose program once waited for GPU-written words. KYTY_NOTE_READBACKS=2 notes those that
 // follow, in the same draw window and with nothing between them, a dispatch of the program that the GPU thread
-// did itself, so that its words could be read; 1 notes all. The GPU thread waits in place for the words of one
-// that no other thread could prepare. Off: in busy places of the game 2 left up to a quarter of them to the GPU
-// thread after all, without a gain. Not constant for the tests.
+// did itself, so that its words could be read; 1 notes all; 0 turns it off. The GPU thread waits in place for
+// the words of one that no other thread could prepare. Default 2: lets DrawRuns workers prepare repeated
+// GPU-word dispatches (e.g. 0x23b1940e56ef5b35) with 0 wrong results, cutting GPU-thread CPU time by ~20%.
 inline int g_note_readbacks = [] {
 	const char* value = std::getenv("KYTY_NOTE_READBACKS");
-	return value == nullptr ? 0 : std::atoi(value);
+	return value == nullptr ? 2 : std::atoi(value);
 }();
 
 // The draw threads read the tables of a stage themselves if the read-ahead helper has not.
@@ -141,13 +141,13 @@ inline const bool g_snorm_image_clears = [] {
 
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
 // of being detiled and loaded whole. KYTY_IMAGE_FILLS: 0 loads it, 1 clears, 2 also compares the memory
-// with the fill and counts what differs, 3 clears only by DCC and to NaN, as Ghost of Yotei does with its
-// motion vectors: loaded, 63 of 64 texels keep old numbers and get no camera motion. Off by default: with 3
-// the scene went black for good once, which a NaN in a temporal history would explain. Not constant for the
-// tests.
+// with the fill and counts what differs, 3 (default) clears only by DCC and to NaN, as Ghost of Yotei
+// does with its motion vectors: loaded, 63 of 64 texels keep old numbers and get no camera motion.
+// UpscaleGuard also sanitizes the motion-vector input of the game's own FSR3 PREPARE_INPUTS pass so NaN
+// cannot poison temporal history. KYTY_IMAGE_FILLS=0 disables it. Not constant for the tests.
 inline int g_image_fills = [] {
 	const char* value = std::getenv("KYTY_IMAGE_FILLS");
-	return value == nullptr ? 0 : std::atoi(value);
+	return value == nullptr ? 3 : std::atoi(value);
 }();
 
 // KYTY_KEEP_TARGETS=1 keeps what the card renders into in video memory: the collector leaves images whose
@@ -190,6 +190,13 @@ inline int g_submit_in_pass = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
+// Submit recorded work to an idle card where one render pass ends and another begins (no extra
+// load/store). KYTY_SUBMIT_BETWEEN_PASSES=1 enables it (default 0, max 12/frame). Not constant for tests.
+inline bool g_submit_between_passes = [] {
+	const char* value = std::getenv("KYTY_SUBMIT_BETWEEN_PASSES");
+	return value != nullptr && value[0] != '0';
+}();
+
 // Dispatches of the shaders below that the guest sends to its async compute queues run on a compute queue
 // of the card, beside graphics work, with KYTY_ASYNC_COMPUTE=1. 0 and unset leave everything on the
 // graphics queue. Read when the device is created. Neither is constant for the tests.
@@ -224,10 +231,11 @@ inline bool g_skip_empty_submits = [] {
 }();
 
 // The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
-// Those of 1.512, then those of 02.002.000 in the same order.
+// Those of 1.512, then those of 02.002.000 in the same order. 0x954024f4f04f71f9 is excluded because
+// it caused heavy CPU/GPU wait stalls (5.46 s/28s) in nighttime camp scenes.
 inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
                                                       0x45901a54018384eaull, 0x666c48a90778606cull,
-                                                      0xfa1d388fee13854bull, 0x954024f4f04f71f9ull,
+                                                      0xfa1d388fee13854bull,
                                                       0x6540d35b864ba0a8ull, 0x9343b120cf56a68cull};
 
 } // namespace Libs::Graphics

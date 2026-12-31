@@ -67,6 +67,30 @@ TEST(ActiveValueForwarding, ForwardsWithinOneMask) {
 	EXPECT_EQ(again.Instruction()->Arg(2), old);
 }
 
+// Loads of both halves keep nothing of a wave scan that used the register before.
+TEST(ActiveValueForwarding, LoadsOfBothHalvesDropTheOldValue) {
+	Shader     s;
+	const auto exec = s.Predicate(0), low = s.Input(1), high = s.Input(2);
+	const auto scan  = s.Emit(ValueOpcode::DppMoveU32, {s.Input(3), Value(true)});
+	const auto first = s.Write(exec, s.Emit(ValueOpcode::BitFieldInsert, {scan, low, Value(0u), Value(16u)}), scan);
+	const auto both  = s.Emit(ValueOpcode::BitFieldInsert, {first, high, Value(16u), Value(16u)});
+	auto&      store = s.Store(Value(0u), s.Write(exec, both, first), exec);
+	EXPECT_EQ(DropOverwrittenHalves(s.program), 0u); // The select between them hides it.
+	s.Run();
+	EXPECT_EQ(DropOverwrittenHalves(s.program), 1u);
+	EXPECT_EQ(store.Arg(4), both);
+	EXPECT_EQ(both.Instruction()->Arg(0), low);
+	EXPECT_EQ(both.Instruction()->Arg(1), high);
+	// Halves that leave a bit of the old value.
+	Shader     other;
+	const auto old    = other.Input(0);
+	const auto narrow = other.Emit(ValueOpcode::BitFieldInsert, {old, other.Input(1), Value(0u), Value(15u)});
+	other.Emit(ValueOpcode::BitFieldInsert, {narrow, other.Input(2), Value(16u), Value(16u)});
+	const auto same = other.Emit(ValueOpcode::BitFieldInsert, {old, other.Input(1), Value(16u), Value(16u)});
+	other.Emit(ValueOpcode::BitFieldInsert, {same, other.Input(2), Value(16u), Value(16u)});
+	EXPECT_EQ(DropOverwrittenHalves(other.program), 0u);
+}
+
 // A store, a load or an atomic under a narrower mask only needs the value where both hold.
 TEST(ActiveValueForwarding, NarrowerMaskImpliesTheWiderOne) {
 	Shader     s;

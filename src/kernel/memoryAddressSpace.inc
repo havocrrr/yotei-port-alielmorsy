@@ -188,6 +188,17 @@ public:
 		return entry != 0 && m_views[entry - 1u].load(std::memory_order_acquire) == 1u;
 	}
 
+	// Whether any page of this part of the backing is mapped in guest memory.
+	[[nodiscard]] bool IsViewed(uint64_t backing_offset, uint64_t size) const {
+		const auto first = backing_offset >> PageBits, last = (backing_offset + size - 1u) >> PageBits;
+		for (auto page = first; page <= last && page < m_size >> PageBits; ++page) {
+			if (m_views[page].load(std::memory_order_acquire) != 0u) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	// Needs no lock either, as the alias stays mapped. A read racing an unmap copies the backing's
 	// current bytes, or zeros for a page unmapped between the check and the copy.
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) const {
@@ -810,7 +821,7 @@ public:
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	                VirtualMemory::Mode               mode,
 	                GuestBackingStore::FailureReason* failure_reason = nullptr) {
-		const MappingChange change;
+		const MappingChange change(vaddr, size, m_backing->IsViewed(backing_offset, size));
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		const bool replacing = ContainsMappedUnlocked(vaddr, size, MappingType::Backing);
 #else
@@ -842,7 +853,7 @@ public:
 		if (!ContainsMappedUnlocked(vaddr, size, MappingType::Backing)) {
 			return false;
 		}
-		const MappingChange change;
+		const MappingChange change(vaddr, size, false);
 		m_backing->Unmap(vaddr, size);
 		RemoveMappedUnlocked(vaddr, size);
 		AddFreeUnlocked(vaddr, size);

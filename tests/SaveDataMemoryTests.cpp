@@ -34,7 +34,8 @@ double GetTimeMs() {
 } // namespace Loader
 
 namespace Libs::LibKernel::FileSystem {
-void Mount(const std::filesystem::path& directory, const std::string& point, bool) {
+void Mount(const std::filesystem::path& directory, const std::string& point, bool,
+           const std::filesystem::path&) {
 	g_mounted_directory = directory;
 	g_test_mounts[point] = directory;
 }
@@ -753,7 +754,8 @@ void TestSearchSortKeys() {
 
 void RunChild(const fs::path& executable, const char* mode) {
 #ifdef _WIN32
-	CHECK(_spawnl(_P_WAIT, executable.string().c_str(), executable.string().c_str(), mode,
+	const auto quoted = "\"" + executable.string() + "\"";
+	CHECK(_spawnl(_P_WAIT, executable.string().c_str(), quoted.c_str(), mode,
 	              static_cast<char*>(nullptr)) == 0);
 #else
 	const pid_t pid = fork();

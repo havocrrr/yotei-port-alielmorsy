@@ -509,6 +509,38 @@ void BufferCache::StartHotCopies(uint64_t limit) {
 	}
 }
 
+// Copies of a buffer that is to go, of finished writes only. PublishHotCopies ends them like the
+// others: pages written again meanwhile stay GPU-written, and so the buffer stays.
+static constexpr uint32_t MaxWriteBacks = 8; // Of one collection.
+
+void BufferCache::StartWriteBacks(const Buffer& buffer, WriteBacks& started) {
+	constexpr uint64_t MaxBytes   = 2 * MiB; // This thread publishes them.
+	constexpr size_t   MaxPending = 16;      // As in StartHotCopies.
+	const auto         known      = m_scheduler.GetMasterSemaphore().KnownGraphicsTick();
+	const auto         end        = buffer.CpuAddress() + buffer.Size();
+	for (auto begin = buffer.CpuAddress(); begin < end; begin += DownloadWindowSize) {
+		if (started.count == MaxWriteBacks || started.bytes >= MaxBytes ||
+		    m_hot_transfers.size() >= MaxPending) {
+			return;
+		}
+		const auto size = std::min(DownloadWindowSize, end - begin);
+		if (!m_gpu_modified_ranges.Intersects(begin, size) || PendingWriteTick(begin, size) != 0 ||
+		    std::ranges::any_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+			    return transfer.busy && transfer.start < begin + size &&
+			           begin < transfer.start + transfer.size;
+		    })) {
+			continue;
+		}
+		if (auto* transfer = RecordGuestTransfer(buffer, begin, size, known, started.batch)) {
+			started.batch = started.batch != nullptr ? started.batch : transfer;
+			started.count++;
+			started.bytes += size;
+			m_hot_transfers.push_back(transfer);
+			m_write_backs++;
+		}
+	}
+}
+
 void BufferCache::PublishHotCopies() {
 	const auto finish = [&](GuestTransfer& transfer) {
 		if (!transfer.busy) {
@@ -911,8 +943,10 @@ bool BufferCache::GpuWritesFinished(uint64_t vaddr) {
 }
 
 void BufferCache::CopyHostStores() {
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
+	static thread_local std::vector<vk::BufferCopy> copies;
+	static thread_local std::vector<BufferUpload>   uploads;
+	copies.clear();
+	uploads.clear();
 	uint64_t                    total_size = 0;
 	const auto                  stores     = m_host_stores.Take();
 	stores.ForEach([&](uint64_t begin, uint64_t end) {
@@ -1273,10 +1307,49 @@ void BufferCache::InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue) 
 	queue(flushed);
 }
 
+namespace {
+
+uint64_t ReadFaultWindowBytes() {
+	const char* env = std::getenv("KYTY_FAULT_WINDOW");
+	if (env == nullptr || env[0] == '\0') {
+		return 0;
+	}
+	const long kib = std::atol(env);
+	if (kib <= 0) {
+		return 0;
+	}
+	const uint64_t clamped = static_cast<uint64_t>(std::clamp(kib, 4l, 256l)) * 1024ull;
+	uint64_t       pow2    = TRACKER_PAGE_SIZE;
+	while (pow2 * 2ull <= clamped) {
+		pow2 *= 2ull;
+	}
+	return pow2;
+}
+
+uint64_t FaultWindowBytes() {
+	static const uint64_t window = ReadFaultWindowBytes();
+	return window;
+}
+
+} // namespace
+
 void BufferCache::HandleWriteFault(uint64_t vaddr, uint64_t size) {
-	const auto page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-	const auto bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - page;
-	InvalidateRange(vaddr, size, [this, page, bytes](bool in_buffer) {
+	uint64_t page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	uint64_t bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - page;
+	if (const uint64_t win = FaultWindowBytes(); win > TRACKER_PAGE_SIZE && bytes < win) {
+		const uint64_t region_start = Common::AlignDown(page, TRACKER_REGION_SIZE);
+		const uint64_t region_end   = region_start + TRACKER_REGION_SIZE;
+		const uint64_t win_start    = std::max(region_start, Common::AlignDown(page, win));
+		const uint64_t win_end      = std::min(region_end, win_start + win);
+		const uint64_t win_bytes    = win_end - win_start;
+		if (win_start <= page && win_end >= page + bytes &&
+		    GuestRange {win_start, win_bytes}.Valid() &&
+		    !m_memory_tracker.IsRegionGpuModified(win_start, win_bytes)) {
+			page  = win_start;
+			bytes = win_bytes;
+		}
+	}
+	InvalidateRange(page, bytes, [this, page, bytes](bool in_buffer) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		m_bda_sync.Add(page, bytes);
 		if (in_buffer) {
@@ -1492,6 +1565,12 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 		}
 		if (wait != nullptr && CopyHotPagesEnabled()) {
 			m_hot_pages.NoteWait(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), m_gc_tick);
+		} else if (CopyHotPagesEnabled()) {
+			m_gpu_modified_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
+				if (first <= vaddr && vaddr < last) {
+					m_hot_pages.NoteTable(Common::AlignDown(first, TRACKER_PAGE_SIZE), last, m_gc_tick);
+				}
+			});
 		}
 		const bool recording = tick == m_scheduler.CurrentTick();
 		const bool pending   = tick != 0 && !m_scheduler.IsFinished(tick);
@@ -2269,7 +2348,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 		GpuTimer::Describe(std::format(" up/{}={:x}", copies.size(), total_size));
 	}
-	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Upload)
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Upload, true)
 	                                  : command.Handle(PerfDiag::ComputeBarrier::Upload);
 	if (!g_one_barrier) [[unlikely]] {
 		const vk::MemoryBarrier before {
@@ -2318,6 +2397,33 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				if (in_place) [[unlikely]] {
 					buffer.in_place_reads++;
 				} else if (g_front_copies == 2) [[unlikely]] {
+					NoteBoundBytes(vaddr, size);
+				}
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
+	}
+	// Second fast-path when FindPageLookup misses (slot collision or unticked buffer) but caller already
+	// resolved a valid BufferId: skip SynchronizeBuffer completely when CPU-unmodified.
+	if (!is_written && !IsBufferInvalid(id)) {
+		auto& buffer = m_slot_buffers[id];
+		if (buffer.IsInBounds(vaddr, size) && !(m_in_place_range_count != 0 && buffer.in_place) &&
+		    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+			bool has_image = false;
+			if (is_texel_buffer) {
+				m_texture_cache.ForEachImageWithAddress(vaddr,
+				                                        [&](ImageId, Image&) { has_image = true; });
+			}
+			if (!has_image) [[likely]] {
+				TouchBuffer(buffer);
+				const auto  page = vaddr >> CACHING_PAGEBITS;
+				const auto& slot = m_page_lookups[page % PAGE_LOOKUPS];
+				m_lookups_done++;
+				m_lookups_taken +=
+				    slot.page != page && slot.page != UINT64_MAX && slot.tick == m_gc_tick ? 1u
+				                                                                           : 0u;
+				NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
+				if (g_front_copies == 2) [[unlikely]] {
 					NoteBoundBytes(vaddr, size);
 				}
 				return {&buffer, buffer.Offset(vaddr)};
@@ -2898,12 +3004,13 @@ void BufferCache::DumpDiagStats(FILE* out) {
 		}
 	}
 	std::fprintf(out,
-	             "  BUFFER_CACHE: count=%llu (%.1f MB) gpu_mod=%llu (%.1f MB) | gc_used=%.1f MB trig=%.1f MB crit=%.1f MB tick=%llu\n",
+	             "  BUFFER_CACHE: count=%llu (%.1f MB) gpu_mod=%llu (%.1f MB) | gc_used=%.1f MB trig=%.1f MB crit=%.1f MB tick=%llu | write_backs=%llu\n",
 	             static_cast<unsigned long long>(total_count), total_bytes / (1024.0 * 1024.0),
 	             static_cast<unsigned long long>(dirty_count), dirty_bytes / (1024.0 * 1024.0),
 	             m_total_used_memory / (1024.0 * 1024.0), m_trigger_gc_memory / (1024.0 * 1024.0),
 	             m_critical_gc_memory / (1024.0 * 1024.0),
-	             static_cast<unsigned long long>(m_gc_tick));
+	             static_cast<unsigned long long>(m_gc_tick),
+	             static_cast<unsigned long long>(std::exchange(m_write_backs, 0)));
 	std::fprintf(out,
 	             "  KNOWN_WRITES: since the start %llu ranges and %llu image lookups left out, %llu new ranges "
 	             "without an image or fill, %llu looked up between fills, wrong %llu\n",
@@ -2952,7 +3059,14 @@ void BufferCache::RunGarbageCollector() {
 	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
 	const size_t   limit      = aggressive ? 64 : 32;
 
-	std::vector<BufferId> dirty_buffers;
+	// What the card wrote is copied without a wait: a full stop for the card in every frame had
+	// freed ~30 KB each. The buffer stays until the copy is published, see StartWriteBacks, and
+	// goes in a later collection if nothing used it meanwhile.
+	const bool            write_back    = aggressive && tick >= m_next_write_back;
+	const bool            can_copy      = m_graphics.transfer_queue != nullptr;
+	WriteBacks            started;
+	uint64_t              written_bytes = 0; // Of the GPU-written buffers old enough to go.
+	std::vector<BufferId> dirty_buffers;     // Without a queue for copies: these are waited for.
 	size_t                retire_count = 0;
 	uint64_t              address_read_bytes = 0; // Of the buffers old enough to go.
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
@@ -2971,8 +3085,14 @@ void BufferCache::RunGarbageCollector() {
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges.Ranges(), buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
-		if (dirty && !aggressive) {
-			return false;
+		if (dirty) {
+			written_bytes += buffer.Size();
+			if (write_back && can_copy) {
+				StartWriteBacks(buffer, started);
+			}
+			if (!write_back || can_copy) {
+				return false;
+			}
 		}
 		address_read_bytes -= buffer.read_by_address ? buffer.Size() : 0;
 		if (dirty) {
@@ -2990,6 +3110,16 @@ void BufferCache::RunGarbageCollector() {
 		}
 		return ++retire_count == limit;
 	});
+	if (started.batch != nullptr) {
+		SubmitGuestTransfers(*started.batch);
+	}
+	if (write_back) {
+		// Too little to get the usage below the limit gathers for a while instead.
+		constexpr uint64_t Pause  = 64; // Collections, one per frame.
+		const bool         enough = started.count == MaxWriteBacks ||
+		                    written_bytes >= (m_total_used_memory - m_critical_gc_memory) / 16;
+		m_next_write_back         = tick + (enough ? 1 : Pause);
+	}
 	if (dirty_buffers.empty()) {
 		return;
 	}
@@ -3046,11 +3176,17 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
 	}();
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
+	static thread_local std::vector<vk::BufferCopy> copies;
+	static thread_local std::vector<BufferUpload>   uploads;
+	copies.clear();
+	uploads.clear();
 	uint64_t                    total_size = 0;
 	uint64_t                    joined     = 0;
-	const auto synchronize = [&](uint64_t begin, uint64_t end) {
+	// Another thread keeps a region locked for as long as a protection call takes. Such regions come last,
+	// when it is mostly done with them. The copies read none of the bytes before all pages are closed.
+	constexpr bool                             BusyLast = true;
+	std::vector<std::pair<uint64_t, uint64_t>> busy;
+	const auto synchronize = [&](uint64_t begin, uint64_t end, bool wait) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
@@ -3076,24 +3212,28 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						joined++;
 					}
 					// Reads follow every range's protection; a write in between re-queues its page.
-					m_memory_tracker.ForEachUploadRange(
-					    first, last - first, false,
-					    [&](uint64_t address, uint64_t bytes) noexcept {
-						    while (bytes != 0) { // In ascending order, as the buffers are.
-							    while (end_of(owner) <= address) ++owner;
-							    auto&      buffer = m_slot_buffers[owner->second];
-							    const auto part   = std::min(bytes, end_of(owner) - address);
-							    if (uploads.empty() || uploads.back().buffer != &buffer) {
-								    uploads.push_back({&buffer, 0});
-							    }
-							    copies.emplace_back(total_size, buffer.Offset(address), part);
-							    uploads.back().end = copies.size();
-							    total_size += part;
-							    address += part;
-							    bytes -= part;
-						    }
-					    },
-					    []() noexcept {});
+					const auto take = [&](uint64_t address, uint64_t bytes) noexcept {
+						while (bytes != 0) { // In ascending order, as the buffers are.
+							while (end_of(owner) <= address) ++owner;
+							auto&      buffer = m_slot_buffers[owner->second];
+							const auto part   = std::min(bytes, end_of(owner) - address);
+							if (uploads.empty() || uploads.back().buffer != &buffer) {
+								uploads.push_back({&buffer, 0});
+							}
+							copies.emplace_back(total_size, buffer.Offset(address), part);
+							uploads.back().end = copies.size();
+							total_size += part;
+							address += part;
+							bytes -= part;
+						}
+					};
+					if (wait) {
+						m_memory_tracker.ForEachUploadRange(first, last - first, false, take, []() noexcept {});
+					} else {
+						m_memory_tracker.ForEachFreeUploadRange(
+						    first, last - first, take,
+						    [&](uint64_t address, uint64_t bytes) { busy.emplace_back(address, bytes); });
+					}
 				}
 			}
 		});
@@ -3110,12 +3250,15 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	uint64_t end   = 0;
 	queued.ForEach([&](uint64_t first, uint64_t last) {
 		if (end == 0 || first - end > MaxGap) {
-			if (end != 0) synchronize(begin, end);
+			if (end != 0) synchronize(begin, end, !BusyLast);
 			begin = first;
 		}
 		end = last;
 	});
-	if (end != 0) synchronize(begin, end);
+	if (end != 0) synchronize(begin, end, !BusyLast);
+	for (const auto& [address, bytes]: busy) {
+		synchronize(address, address + bytes, true);
+	}
 	if (track_seq) [[unlikely]] {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}

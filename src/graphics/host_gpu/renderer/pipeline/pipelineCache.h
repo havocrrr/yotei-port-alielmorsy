@@ -412,6 +412,10 @@ public:
 		};
 		Stage    vertex, pixel;
 		uint64_t shader_map = 0; // ShaderMapVersion() before the shaders were looked up.
+		uint32_t mappings   = 0; // LibKernel::Memory::MappingEpoch() then.
+		// GPU thread, for a stage that still holds: whether memory was mapped or unmapped since. What was worked
+		// out from the memory map beside the tables, as the sizes of buffers, is then to be done again.
+		[[nodiscard]] bool MapChanged() const;
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
@@ -435,7 +439,7 @@ public:
 	// vertex attributes and buffers are not looked at again: nothing between the draws of a run tells
 	// the guest that it may rewrite what they read.
 	[[nodiscard]] bool FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
-	                                          const DrawRenderState& state);
+	                                          DrawRenderState& state);
 	// The same for one stage.
 	[[nodiscard]] bool FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const;
 	// Statistics: why FinishStage has just refused the stage.
@@ -527,7 +531,8 @@ private:
 			size_t                                       modules = 0; // As many as there were.
 			size_t                                       module  = 0;
 		};
-		static constexpr size_t                      MaxServed = 8;
+		// Some shaders take turns between dozens of variants, and a search is dear.
+		static constexpr size_t                      MaxServed = 128;
 		std::vector<Served>                          served;
 		size_t                                       next_served = 0;
 		std::vector<uint32_t>                        serving_inputs; // Scratch.
@@ -766,8 +771,8 @@ private:
 	bool                          m_names_motion_target = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
-	// The entry of the last draw.
-	std::pair<const GraphicsPipelineKey, Pipeline>*                            m_last_pipeline = nullptr;
+	// Recent draw pipeline entries (MRU at index 0).
+	std::array<std::pair<const GraphicsPipelineKey, Pipeline>*, 4>             m_recent_pipelines {};
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	// Pipelines are created when the game first needs them, see Config::PipelinesOnDemandEnabled. Needs a
 	// driver cache and a store. The modules in the store are freed then.

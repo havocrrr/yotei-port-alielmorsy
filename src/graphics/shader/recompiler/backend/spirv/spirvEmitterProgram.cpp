@@ -233,6 +233,7 @@ bool ShouldShareUniformHalf(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
+	    op == Op::ThreadPiece || op == Op::ThreadVote ||
 	    op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
 	    (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress)) {
 		return true;
@@ -333,6 +334,7 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 		} else {
 			emitted_non_phi = true;
 		}
+		if (ctx.state.wave_barriers.before.contains(&inst)) EmitWaveBarrier(ctx.state);
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
 			ctx.state.lane_half = half;
@@ -345,6 +347,7 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 		}
 		ctx.state.lane_half = 0;
 	}
+	if (ctx.state.wave_barriers.at_end.contains(block)) EmitWaveBarrier(ctx.state);
 }
 
 void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structured) {
@@ -642,6 +645,23 @@ const IR::ExportInfo& ValueEmitContext::Export(const IR::Inst& inst) const {
 	std::abort();
 }
 
+static void FindThreadValues(EmitterState& state) {
+	std::vector<const IR::Inst*> pending;
+	const auto                   add = [&](const IR::Inst* inst) {
+		if (state.thread_values.insert(inst).second) pending.push_back(inst);
+	};
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::ThreadPiece) add(&inst);
+		}
+	}
+	while (!pending.empty()) {
+		const auto* inst = pending.back();
+		pending.pop_back();
+		for (const auto& use: inst->Uses()) add(use.user);
+	}
+}
+
 void EmitProgram(EmitterState& state) {
 	const auto&      program = state.program;
 	ValueEmitContext ctx(state);
@@ -715,6 +735,7 @@ void EmitProgram(EmitterState& state) {
 		ctx.dispatcher_spills       = &dispatch.spills[0];
 		high.dispatcher_spills      = &dispatch.spills[1];
 	}
+	FindThreadValues(state);
 	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
 	FindMeshWalks(ctx);

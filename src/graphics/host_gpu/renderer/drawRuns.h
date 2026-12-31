@@ -14,6 +14,7 @@
 #include <memory>
 #include <stop_token>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -28,18 +29,27 @@ struct DispatchArgs {
 };
 using NotedArgs = std::variant<DrawIndexArgs, DrawAutoArgs, DispatchArgs>;
 
+// Flushes and waits of the card between two noted draws. They end the draw window (BufferCache), but nothing
+// waits for them here, so the run goes on.
+struct NotedFlushes {
+	uint32_t count   = 0;
+	bool     compute = false; // One of them waits for dispatches.
+};
+
 // A draw or direct dispatch whose packet was read, but that is not recorded yet.
 struct NotedDraw {
 	NotedArgs                                 args;
 	TableReadAhead::Place                     place;
 	uint32_t                                  opcode  = 0;
 	uint64_t                                  window  = 0; // BufferCache::DrawWindow() of its packet.
-	// Registers of the draw. The context is that of an earlier draw while it does not change. A dispatch has
+	NotedFlushes                              flushes;     // Before its packet.
+	// Registers of the draw. Draws share a context while it does not change, see DrawRuns::Add. A dispatch has
 	// only the compute part of the shaders: the rest is of whatever had the slot before, and the context null.
-	HW::Context*                              context = nullptr;
+	HW::Context*                              context        = nullptr;
+	uint64_t                                  context_number = 0; // Draws with the same share a context. Never 0.
 	HW::UserConfig                            user_config;
 	HW::Shader                                shaders;
-	HW::Context                               own_context;
+	HW::Context                               own_context; // Of any draw in the run, see DrawRuns::Add.
 	// What other threads found. The state is only filled if it is ready.
 	bool                                      ready = false;
 	DrawRenderState                           state;
@@ -54,7 +64,7 @@ struct NotedDraw {
 	PreparedBindings                          pixel_bindings;
 };
 
-// Draws that follow each other with nothing but register packets between them. The GPU thread notes
+// Draws that follow each other with nothing but register packets and flushes between them. The GPU thread notes
 // them while it reads the packets, and other threads find their shaders and tables meanwhile. At the
 // first other packet the GPU thread records them in their order. A draw that no other thread has
 // begun, or that would change something shared, it does as if there were no run.
@@ -63,6 +73,8 @@ struct NotedDraw {
 class DrawRuns {
 public:
 	static constexpr uint32_t MaxDraws = 128;
+	// So many are recorded once a run of draws is full. The others stay, so that the threads keep their lead.
+	static constexpr uint32_t DrawsPerPart = 32;
 
 	DrawRuns(RenderContext& context, uint32_t threads);
 	~DrawRuns();
@@ -70,16 +82,31 @@ public:
 
 	// GPU thread, as everything below.
 	[[nodiscard]] bool Empty() const noexcept { return m_added == m_recorded; }
-	[[nodiscard]] bool Full() const noexcept { return m_added - m_recorded == MaxDraws; }
+	[[nodiscard]] bool Full() const noexcept { return Pending() == MaxDraws; }
+	// Noted and not recorded yet, with the one that Next returned.
+	[[nodiscard]] uint32_t Pending() const noexcept { return static_cast<uint32_t>(m_added - m_recorded); }
 	// Notes a draw with the registers it has now. context_changed: since the last draw added; dispatches
 	// do not look at it.
 	void               Add(const NotedArgs& args, const TableReadAhead::Place& place, uint32_t opcode,
 	                       const DrawRegisters& registers, bool context_changed);
+	// Notes a packet that does nothing but order the draws before it. Only while the run is not empty.
+	void               NoteFlush(bool compute);
+	// Those after the last draw that is not recorded yet. To be asked for once all are recorded.
+	[[nodiscard]] NotedFlushes TakeFlushes() noexcept { return std::exchange(m_flushes, {}); }
+	// GPU thread: it has ended the window of so many.
+	void               FlushesDone(uint32_t count) noexcept { m_open_flushes -= count; }
+	// Whether a flush lies behind a draw that is not recorded yet.
+	[[nodiscard]] bool HasOpenFlushes() const noexcept { return m_open_flushes != 0; }
+	// The draw window of the packet at hand, once the draws noted before it are recorded.
+	[[nodiscard]] uint64_t Window() const;
 	// Whether the run is one of dispatches. Only while it is not empty.
 	[[nodiscard]] bool HoldsDispatches() const noexcept { return m_dispatches; }
 	// The next draw to record. It stays valid until Done.
 	[[nodiscard]] NotedDraw& Next();
-	void                Done() noexcept { m_recorded++; }
+	void                Done() noexcept {
+		m_recorded++;
+		m_waking = false;
+	}
 	// The draw after that of Next, if another thread is through with it; else null.
 	[[nodiscard]] const NotedDraw* Following() const noexcept {
 		if (m_added - m_recorded < 2u) return nullptr;
@@ -96,6 +123,7 @@ private:
 	enum class Progress : uint32_t { Waiting, Done };
 	struct alignas(64) Slot {
 		std::atomic<Progress> progress {Progress::Waiting};
+		std::atomic<uint32_t> owner {0}; // The thread that prepares it, for LockBoost.
 		NotedDraw             draw;
 	};
 
@@ -116,13 +144,19 @@ private:
 	uint64_t                                            m_added    = 0;
 	uint64_t                                            m_recorded = 0;
 	uint64_t                                            m_first    = 0; // Of this run.
-	bool                                                m_waking   = false; // In this run.
+	uint64_t                                            m_contexts = 0; // Copied since the start.
+	NotedFlushes                                        m_flushes; // Since the last draw added.
+	uint32_t                                            m_open_flushes = 0; // Of the whole run.
+	bool                                                m_waking   = false; // Since the last draw was recorded.
 	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.
 	bool                                                m_describes = true;
 	bool                                                m_plants_difference = false; // Tests, for the check mode.
 	// How long a thread without work looks for some before it sleeps.
 	std::chrono::microseconds                           m_spin_time;
+	uint64_t                                            m_batch_size   = 2;
+	uint64_t                                            m_worth_waking = 4;
+	int                                                 m_priority     = 1;
 	alignas(64) std::atomic<uint64_t> m_published {0};
 	alignas(64) std::atomic<uint64_t> m_claimed {0};
 	alignas(64) std::atomic<uint32_t> m_wake {0};
