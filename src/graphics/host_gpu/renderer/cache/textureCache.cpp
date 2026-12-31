@@ -1526,15 +1526,26 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.IsVolume()) {
 			return {merged_id};
 		}
-		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
-		     " requested=%ux%u "
-		     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
-		     " type=%u/%u tile=%u/%u\n",
-		     requested.data.address, requested.resources.levels, requested.resources.layers,
-		     cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
-		     cached.info.data.size, static_cast<uint32_t>(requested.type),
-		     static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
-		     static_cast<uint32_t>(cached.info.tile_mode));
+		// The requested image is the larger one and still does not hold the cached one: PPSA26344
+		// gives the memory of a target with six levels to an array of twelve layers, and of a volume
+		// to one of another shape. Neither is a view of the other, so an unused image goes and a used
+		// one stays beside the new one.
+		static uint32_t reported = 0; // FindImage holds m_lock.
+		if (reported < 16) {
+			reported++;
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "TextureCache: two layouts at one address, address=0x{:016x} requested={}x{} "
+			    "cached={}x{} requested_size=0x{:x} cached_size=0x{:x} type={}/{} tile={}/{}\n",
+			    requested.data.address, requested.resources.levels, requested.resources.layers,
+			    cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
+			    cached.info.data.size, static_cast<uint32_t>(requested.type),
+			    static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
+			    static_cast<uint32_t>(cached.info.tile_mode)));
+		}
+		if (safe_to_delete) {
+			FreeImage(cached_id, true);
+		}
+		return {merged_id};
 	}
 
 	if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {

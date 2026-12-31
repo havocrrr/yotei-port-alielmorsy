@@ -86,6 +86,9 @@ ShaderBuild g_shader_build {
         [](const ShaderModule& module) {
             return ShaderRecompiler::IR::NeedsWaveBarriers(module.info.shader_hash);
         }, // Contact shadows and other 1-wave LDS shaders need barriers on host threads.
+        [](const ShaderModule& module) {
+            return module.info.stage == ShaderType::Compute;
+        }, // RTX 50 cards ran lanes that are done in other compute shaders too, see EmitConditionRef.
     }};
 
 namespace {

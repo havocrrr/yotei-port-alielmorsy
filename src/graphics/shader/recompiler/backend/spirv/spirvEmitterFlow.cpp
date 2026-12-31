@@ -923,7 +923,12 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 	                              TypeBool(ctx.state), result,
 	                              ConstantU32(ctx.state, spv::ScopeSubgroup), predicate);
-	return result;
+	if (ctx.state.program.stage != ShaderType::Compute) return result;
+	// The same value in every lane, since the vote counts the lane's own predicate. Without it
+	// NVIDIA's RTX 50 cards miscompile some of these branches: a value merged after one holds in
+	// every lane, and lanes that are done run on.
+	return Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr, TypeBool(ctx.state),
+	              result, predicate);
 }
 
 uint32_t EmitBallot(ValueEmitContext& ctx, IR::Value predicate) {
