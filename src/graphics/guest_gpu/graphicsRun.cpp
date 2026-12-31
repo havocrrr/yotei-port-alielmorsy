@@ -1582,7 +1582,7 @@ void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 			runs->Done();
 			continue;
 		}
-		CountDraw();
+		CountDraw(&draw);
 		bool drawn = false;
 		if (const auto* indexed = std::get_if<DrawIndexArgs>(&draw.args)) {
 			drawn = executor.DrawIndex(CurrentBuffer(), *indexed, &draw);
@@ -1718,14 +1718,16 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 }
 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
-void CommandProcessor::CountDraw() {
+void CommandProcessor::CountDraw(const NotedDraw* noted) {
 	if (g_current_execution != nullptr && g_current_execution->IsAwaitingReadback()) [[unlikely]] {
 		return; // Counted before its packet was suspended.
 	}
 	if (m_open_queries != 0) [[unlikely]] {
 		GuestQueryStats::NoteDrawInQuery();
 	}
-	GetScheduler().CountWork();
+	const bool pass_change = g_submit_between_passes &&
+	                         m_renderer.GetRenderExecutor().ChangesPass(GetScheduler().Buffer(), noted);
+	GetScheduler().CountWork(pass_change);
 	if (m_flush_draws == 0) {
 		return;
 	}

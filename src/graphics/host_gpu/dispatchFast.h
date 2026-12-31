@@ -190,6 +190,13 @@ inline int g_submit_in_pass = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
+// Submit recorded work to an idle card where one render pass ends and another begins (no extra
+// load/store). KYTY_SUBMIT_BETWEEN_PASSES=1 enables it (default 0, max 12/frame). Not constant for tests.
+inline bool g_submit_between_passes = [] {
+	const char* value = std::getenv("KYTY_SUBMIT_BETWEEN_PASSES");
+	return value != nullptr && value[0] != '0';
+}();
+
 // Dispatches of the shaders below that the guest sends to its async compute queues run on a compute queue
 // of the card, beside graphics work, with KYTY_ASYNC_COMPUTE=1. 0 and unset leave everything on the
 // graphics queue. Read when the device is created. Neither is constant for the tests.

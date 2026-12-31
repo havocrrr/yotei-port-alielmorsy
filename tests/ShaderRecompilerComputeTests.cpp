@@ -755,7 +755,7 @@ struct RenderExecutorTestAccess {
   // Makes these the targets of the last draw.
   static void RememberTargets(RenderExecutor &executor, const HW::Context &registers,
                               const RenderColorInfo &color, const RenderDepthInfo &depth) {
-    executor.RememberTargets(registers, 1u);
+    executor.RememberTargets(registers, 1u, true);
     executor.m_targets.colors[0] = color;
     executor.m_targets.color_count = 1;
     executor.m_targets.depth = depth;

@@ -508,7 +508,11 @@ private:
 	void                      BindRenderTarget(ImageId id);
 	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
 	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
-	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask);
+	// Whether the next draw with buffer's current registers ends the open render pass and begins
+	// another. Returns false when no pass is open, targets are unknown, or only non-attachment state changed.
+	[[nodiscard]] bool        ChangesPass(const CommandBuffer& buffer,
+	                                      const NotedDraw*     noted = nullptr) const noexcept;
+	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps);
 	// Whether an indirect draw can be left out: the host can read its records, none has vertices and
 	// instances, and all that recording it would do besides was done for the last draw.
 	[[nodiscard]] bool        DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
@@ -562,6 +566,8 @@ private:
 		bool                                                       known       = false;
 		uint32_t                                                   mrt_mask    = 0;
 		uint32_t                                                   target_mask = 0;
+		uint32_t                                                   shader_mask = 0;
+		bool                                                       had_ps      = false;
 		std::array<HW::RenderTarget, RENDER_COLOR_ATTACHMENTS_MAX> colors;
 		HW::DepthRenderTarget                                      depth;
 		HW::RenderControl                                          render_control;

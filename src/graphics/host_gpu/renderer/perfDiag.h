@@ -260,6 +260,7 @@ struct Stats {
 	Counter                           gc_calls {0};
 	Counter                           idle_submits {0};
 	Counter                           pass_submits {0}; // Of these: inside a pass.
+	Counter                           submits_between_passes {0}; // Of these: at a pass change.
 	Counter                           readbacks_inside {0}; // Served within a packet.
 	Counter                           readbacks_joined {0}; // Shared a copy.
 	Counter                           readbacks_recorded {0}; // Of unsubmitted writes.
@@ -869,12 +870,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out,
 	             "  READBACK_PATHS: transfer_ready=%.1f/s transfer_pending=%.1f/s deferred=%.1f/s "
 	             "guest_transfer=%.1f/s drain=%.1f/s | early submits: idle=%.1f/s (inside a "
-	             "pass %.1f/s) hot=%.1f/s | requests %.1f/s, answered before a sleep %.1f/s\n",
+	             "pass %.1f/s, between %.1f/s) hot=%.1f/s | requests %.1f/s, answered before a sleep %.1f/s\n",
 	             path(ReadbackPath::TransferReady), path(ReadbackPath::TransferPending),
 	             path(ReadbackPath::Deferred), path(ReadbackPath::GuestTransfer),
 	             path(ReadbackPath::Drain),
 	             s.idle_submits.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.pass_submits.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.submits_between_passes.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.hot_submits.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.requests.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.requests_awake.exchange(0, std::memory_order_relaxed) / seconds);

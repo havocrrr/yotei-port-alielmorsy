@@ -19,6 +19,7 @@
 
 namespace Libs::Graphics {
 
+struct NotedDraw;
 struct NotedFlushes;
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
@@ -182,7 +183,7 @@ private:
 	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
 	template <typename Dispatch>
 	void DispatchWithInputs(Dispatch&& dispatch);
-	void                CountDraw();
+	void                CountDraw(const NotedDraw* noted = nullptr);
 	// Nothing if the queue is suspended until the host can read it.
 	std::optional<uint32_t> NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

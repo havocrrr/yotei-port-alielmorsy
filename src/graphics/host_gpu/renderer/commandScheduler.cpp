@@ -923,6 +923,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushFrame() {
+	m_pass_change_submits = 0;
 	const auto tick = Submit();
 	m_command_pool.AdvanceFrameSlot(tick);
 	if (m_async_pool != nullptr) {
@@ -957,7 +958,7 @@ bool CommandScheduler::HoldsWork() {
 	return waits(m_pending_operations) || waits(m_priority_operations);
 }
 
-void CommandScheduler::CountWork() {
+void CommandScheduler::CountWork(bool pass_change) {
 	static const uint32_t WorkPerCheck = [] {
 		const char* env = std::getenv("KYTY_EARLY_SUBMIT_WORK");
 		if (env == nullptr || env[0] == '\0') {
@@ -986,14 +987,24 @@ void CommandScheduler::CountWork() {
 		m_work       = 0;
 		m_work_check = WorkPerCheck;
 	}
-	const bool in_pass = m_command.OpenPass() != 0;
-	if (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass))) {
-		const auto before = ahead && m_work_tick > 2 && m_work >= WorkInPass ? 2u : 1u;
+	const bool in_pass        = m_command.OpenPass() != 0;
+	const bool between_passes = in_pass && pass_change && g_submit_between_passes &&
+	                            m_pass_change_submits < s_max_pass_change_submits &&
+	                            m_work >= 16u;
+	if (between_passes ||
+	    (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass)))) {
+		const auto before =
+		    ahead && m_work_tick > 2 && (between_passes || m_work >= WorkInPass) ? 2u : 1u;
 		// While dispatches are recorded for the compute queue, that one counts too.
 		if (m_async_open ? IsFree(m_work_tick - before) : IsGraphicsDone(m_work_tick - before)) {
 			auto& stats = PerfDiag::GetStats();
 			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
-			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
+			stats.pass_submits.fetch_add(in_pass && !between_passes ? 1 : 0,
+			                             std::memory_order_relaxed);
+			if (between_passes) {
+				m_pass_change_submits++;
+				stats.submits_between_passes.fetch_add(1, std::memory_order_relaxed);
+			}
 			const auto draw_tick = DrawTick();
 			const auto bda_tick  = BdaTick();
 			const bool bda_known = m_command.m_bda_tick == draw_tick;
@@ -1002,7 +1013,7 @@ void CommandScheduler::CountWork() {
 			m_work_tick = CurrentTick();
 			m_idle_from = bda_tick;
 			m_idle_tick = m_work_tick;
-			if (in_pass) {
+			if (in_pass && !between_passes) {
 				m_cut_from = draw_tick;
 				m_cut_tick = m_work_tick;
 			}
@@ -1013,9 +1024,11 @@ void CommandScheduler::CountWork() {
 					m_command.m_bda_followed = followed;
 				}
 			}
-			m_work      = 0;
+			m_work = 0;
 		}
-		m_work_check = m_work + WorkPerCheck;
+		if (!between_passes) {
+			m_work_check = m_work + WorkPerCheck;
+		}
 	}
 	// After the submission above: this draw or dispatch goes into the next one.
 	if (WaitLog::g_enabled) [[unlikely]] {
@@ -1025,6 +1038,7 @@ void CommandScheduler::CountWork() {
 }
 
 void CommandScheduler::EndTrialFrame() {
+	m_pass_change_submits = 0;
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
 	}
