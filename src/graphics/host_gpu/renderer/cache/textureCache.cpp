@@ -809,7 +809,9 @@ void TextureCache::TrimKeptTextures() {
 	if (m_kept_bytes <= limit) [[likely]] {
 		return;
 	}
-	size_t deletions = m_card_full ? 60 : 20;
+	constexpr auto MostTime  = std::chrono::microseconds(500);
+	const auto     start     = std::chrono::steady_clock::now();
+	size_t         deletions = m_card_full ? 60 : 20;
 	m_kept_textures.ForEachItemBelow(m_gc_tick, [&](ImageId id) {
 		auto& image = m_slot_images[id];
 		if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {
@@ -818,6 +820,9 @@ void TextureCache::TrimKeptTextures() {
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			--deletions;
+			if (deletions % 4 == 0 && std::chrono::steady_clock::now() - start > MostTime) [[unlikely]] {
+				return true;
+			}
 		}
 		return deletions == 0 || m_kept_bytes <= limit;
 	});

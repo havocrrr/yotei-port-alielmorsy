@@ -509,6 +509,38 @@ void BufferCache::StartHotCopies(uint64_t limit) {
 	}
 }
 
+// Copies of a buffer that is to go, of finished writes only. PublishHotCopies ends them like the
+// others: pages written again meanwhile stay GPU-written, and so the buffer stays.
+static constexpr uint32_t MaxWriteBacks = 8; // Of one collection.
+
+void BufferCache::StartWriteBacks(const Buffer& buffer, WriteBacks& started) {
+	constexpr uint64_t MaxBytes   = 2 * MiB; // This thread publishes them.
+	constexpr size_t   MaxPending = 16;      // As in StartHotCopies.
+	const auto         known      = m_scheduler.GetMasterSemaphore().KnownGraphicsTick();
+	const auto         end        = buffer.CpuAddress() + buffer.Size();
+	for (auto begin = buffer.CpuAddress(); begin < end; begin += DownloadWindowSize) {
+		if (started.count == MaxWriteBacks || started.bytes >= MaxBytes ||
+		    m_hot_transfers.size() >= MaxPending) {
+			return;
+		}
+		const auto size = std::min(DownloadWindowSize, end - begin);
+		if (!m_gpu_modified_ranges.Intersects(begin, size) || PendingWriteTick(begin, size) != 0 ||
+		    std::ranges::any_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+			    return transfer.busy && transfer.start < begin + size &&
+			           begin < transfer.start + transfer.size;
+		    })) {
+			continue;
+		}
+		if (auto* transfer = RecordGuestTransfer(buffer, begin, size, known, started.batch)) {
+			started.batch = started.batch != nullptr ? started.batch : transfer;
+			started.count++;
+			started.bytes += size;
+			m_hot_transfers.push_back(transfer);
+			m_write_backs++;
+		}
+	}
+}
+
 void BufferCache::PublishHotCopies() {
 	const auto finish = [&](GuestTransfer& transfer) {
 		if (!transfer.busy) {
@@ -2972,12 +3004,13 @@ void BufferCache::DumpDiagStats(FILE* out) {
 		}
 	}
 	std::fprintf(out,
-	             "  BUFFER_CACHE: count=%llu (%.1f MB) gpu_mod=%llu (%.1f MB) | gc_used=%.1f MB trig=%.1f MB crit=%.1f MB tick=%llu\n",
+	             "  BUFFER_CACHE: count=%llu (%.1f MB) gpu_mod=%llu (%.1f MB) | gc_used=%.1f MB trig=%.1f MB crit=%.1f MB tick=%llu | write_backs=%llu\n",
 	             static_cast<unsigned long long>(total_count), total_bytes / (1024.0 * 1024.0),
 	             static_cast<unsigned long long>(dirty_count), dirty_bytes / (1024.0 * 1024.0),
 	             m_total_used_memory / (1024.0 * 1024.0), m_trigger_gc_memory / (1024.0 * 1024.0),
 	             m_critical_gc_memory / (1024.0 * 1024.0),
-	             static_cast<unsigned long long>(m_gc_tick));
+	             static_cast<unsigned long long>(m_gc_tick),
+	             static_cast<unsigned long long>(std::exchange(m_write_backs, 0)));
 	std::fprintf(out,
 	             "  KNOWN_WRITES: since the start %llu ranges and %llu image lookups left out, %llu new ranges "
 	             "without an image or fill, %llu looked up between fills, wrong %llu\n",
@@ -3026,7 +3059,14 @@ void BufferCache::RunGarbageCollector() {
 	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
 	const size_t   limit      = aggressive ? 64 : 32;
 
-	std::vector<BufferId> dirty_buffers;
+	// What the card wrote is copied without a wait: a full stop for the card in every frame had
+	// freed ~30 KB each. The buffer stays until the copy is published, see StartWriteBacks, and
+	// goes in a later collection if nothing used it meanwhile.
+	const bool            write_back    = aggressive && tick >= m_next_write_back;
+	const bool            can_copy      = m_graphics.transfer_queue != nullptr;
+	WriteBacks            started;
+	uint64_t              written_bytes = 0; // Of the GPU-written buffers old enough to go.
+	std::vector<BufferId> dirty_buffers;     // Without a queue for copies: these are waited for.
 	size_t                retire_count = 0;
 	uint64_t              address_read_bytes = 0; // Of the buffers old enough to go.
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
@@ -3045,8 +3085,14 @@ void BufferCache::RunGarbageCollector() {
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges.Ranges(), buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
-		if (dirty && !aggressive) {
-			return false;
+		if (dirty) {
+			written_bytes += buffer.Size();
+			if (write_back && can_copy) {
+				StartWriteBacks(buffer, started);
+			}
+			if (!write_back || can_copy) {
+				return false;
+			}
 		}
 		address_read_bytes -= buffer.read_by_address ? buffer.Size() : 0;
 		if (dirty) {
@@ -3064,6 +3110,16 @@ void BufferCache::RunGarbageCollector() {
 		}
 		return ++retire_count == limit;
 	});
+	if (started.batch != nullptr) {
+		SubmitGuestTransfers(*started.batch);
+	}
+	if (write_back) {
+		// Too little to get the usage below the limit gathers for a while instead.
+		constexpr uint64_t Pause  = 64; // Collections, one per frame.
+		const bool         enough = started.count == MaxWriteBacks ||
+		                    written_bytes >= (m_total_used_memory - m_critical_gc_memory) / 16;
+		m_next_write_back         = tick + (enough ? 1 : Pause);
+	}
 	if (dirty_buffers.empty()) {
 		return;
 	}

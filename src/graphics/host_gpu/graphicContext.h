@@ -168,6 +168,10 @@ struct GraphicContext {
 
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
+	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL UpscalerInstanceProcAddr(VkInstance instance,
+	                                                                         const char* name);
+	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL UpscalerDeviceProcAddr(VkDevice    device,
+	                                                                       const char* name);
 	void               LogMemoryBudget() const;
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;

@@ -59,6 +59,43 @@ static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice             
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &prioritized, callbacks, memory);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL AllocateForUpscaler(VkDevice                     device,
+                                                          const VkMemoryAllocateInfo*  info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkDeviceMemory*              memory) {
+	bool has_priority = g_device_local_types == 0; // Without the extension.
+	for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr;
+	     next       = next->pNext) {
+		has_priority |= next->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+	}
+	if (info->allocationSize >= 1u << 20u) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Upscaler: {:.1f} MB of memory type {}{}\n",
+		    static_cast<double>(info->allocationSize) / 1048576.0, info->memoryTypeIndex,
+		    has_priority ? ", priority left as it is" : ""));
+	}
+	return has_priority
+	           ? VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, info, callbacks, memory)
+	           : AllocateWithPriority(device, info, callbacks, memory);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GraphicContext::UpscalerDeviceProcAddr(VkDevice    device,
+                                                                                const char* name) {
+	return std::strcmp(name, "vkAllocateMemory") == 0
+	           ? reinterpret_cast<PFN_vkVoidFunction>(AllocateForUpscaler)
+	           : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device, name);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+GraphicContext::UpscalerInstanceProcAddr(VkInstance instance, const char* name) {
+	if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
+		return reinterpret_cast<PFN_vkVoidFunction>(UpscalerDeviceProcAddr);
+	}
+	return std::strcmp(name, "vkAllocateMemory") == 0
+	           ? reinterpret_cast<PFN_vkVoidFunction>(AllocateForUpscaler)
+	           : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(instance, name);
+}
+
 static bool DisabledByEnvironment(const char* name);
 
 static bool MakesBlocksAhead() {

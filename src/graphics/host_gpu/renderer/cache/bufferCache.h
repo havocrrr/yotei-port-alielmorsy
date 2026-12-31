@@ -439,6 +439,12 @@ private:
 		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
+	struct WriteBacks { // Of one collection.
+		GuestTransfer* batch = nullptr;
+		uint32_t       count = 0;
+		uint64_t       bytes = 0;
+	};
+	void StartWriteBacks(const Buffer& buffer, WriteBacks& started);
 	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
 	struct GuestWait {
 		uint64_t       tick     = 0;
@@ -579,6 +585,8 @@ private:
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_max_address_read_bytes = 256ull * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	uint64_t m_next_write_back    = 0; // First m_gc_tick that may copy out of GPU-written buffers again.
+	uint64_t m_write_backs        = 0; // Diagnostics.
 	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
 	struct ParticleCount {
 		ParticleCounts::Slot*    slot = nullptr;

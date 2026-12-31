@@ -1334,11 +1334,11 @@ void WindowContext::CreateVulkan() {
 			                            &graphic_ctx.ready_transfer_queue);
 		}
 	}
-	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
-	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
-	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	Dlss::Init(graphic_ctx, GraphicContext::UpscalerInstanceProcAddr,
+	           GraphicContext::UpscalerDeviceProcAddr);
+	Fsr::Init(graphic_ctx, GraphicContext::UpscalerDeviceProcAddr);
 	FrameGeneration::Init(graphic_ctx.physical_device, graphic_ctx.device,
-	                      VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	                      GraphicContext::UpscalerDeviceProcAddr);
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
